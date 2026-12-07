@@ -5,20 +5,22 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 ## 安装
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
-2. 在解压目录打开 PowerShell，执行下方安装命令。用 `-ProjectPath` 指定 Codex 工作区根目录（通常是打开 Codex 的目录，也可直接指定单个仓库根目录）。安装会自动备份并更新该目录的 `AGENTS.md`，写入每轮代码修改前 Start、修改及验证后 Finish 的完整命令规则。
+2. 在解压目录打开 PowerShell，运行下方安装命令。安装会自动备份并更新 Codex 全局 AGENTS.md，写入每轮代码修改前 Start、修改及验证后 Finish 的完整规则。
 3. IDEA 2025.3 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.3.zip`，重启 IDEA。
 
 需要 Windows PowerShell 5.1、Git 和 IntelliJ IDEA。生成批次另需 PowerShell 7。插件当前兼容 IDEA 2025.3（253），其他版本尚未验证。
 
-安装命令（替换成自己的项目路径）：
+安装命令：
 
 ```powershell
-.\Install.ps1 -ProjectPath 'C:\Projects\my-workspace'
-# 多个工作区也可以一次安装规则：
-# .\Install.ps1 -ProjectPath 'C:\Projects\workspace-a', 'D:\Projects\workspace-b'
+.\Install.ps1
+# 自定义 Codex 主目录时也可显式指定：
+# .\Install.ps1 -CodexHome 'D:\CodexHome'
 ```
 
-未传 ProjectPath 时安装器会要求输入目标，避免把规则写到解压目录。运行脚本和批次统一放在 `%LOCALAPPDATA%\CodexSwitch2IDEA`。AGENTS.md 原文保留，首次修改前生成同目录备份，再次安装只更新带标记的规则段，避免重复追加。自动生成的规则段使用英文，兼容 Windows PowerShell 5.1 对无 BOM 脚本的读取，文档文件使用 UTF-8 无 BOM。
+规则默认写入 `%USERPROFILE%\.codex\AGENTS.md`；设置了 `CODEX_HOME` 时使用该目录，也可以通过 `-CodexHome` 指定。运行脚本和批次统一放在 `%LOCALAPPDATA%\CodexSwitch2IDEA`。
+
+全局 AGENTS.md 原文保留，修改前生成同目录备份，再次安装只更新工具带标记的规则段。规则段使用英文，兼容 Windows PowerShell 5.1 对无 BOM 脚本的读取；AGENTS.md 使用 UTF-8 无 BOM。规则适用于各工作区，每次仍由代理识别当前实际修改的 Git 仓库。
 
 规则要求代理实际调用以下脚本，Start / Finish 是脚本参数：
 
@@ -30,7 +32,7 @@ $review = "$env:LOCALAPPDATA\CodexSwitch2IDEA\Review-CodexBatch.ps1"
 & $review Finish $repo $batch
 ```
 
-安装规则后，在目标工作区开启新会话以确保代理加载 AGENTS.md。若全局指令禁止读取项目 AGENTS.md，需要在会话中明确要求遵守这份文件。现有会话应明确要求重新读取。该规则驱动代理记录批次，IDEA 本身不会自动捕获 Codex 的每轮编辑。
+安装后开启新会话以加载 Codex 全局 AGENTS.md，现有会话应明确要求重新读取全局文件。该规则驱动代理记录批次，IDEA 本身不会自动捕获 Codex 的每轮编辑。
 
 ## 快捷键
 
@@ -78,7 +80,7 @@ $repo = 'C:\Projects\my-project'
 
 ## 更新、退出与卸载
 
-更新前退出通知区域的 Codex to IDEA，再替换脚本，重新运行带 `-ProjectPath` 的 Install.ps1。插件通过 Install Plugin from Disk 更新，随后重启 IDEA。已有批次目录可以继续保留。
+更新前退出通知区域的 Codex to IDEA，再替换脚本，重新运行 Install.ps1。插件通过 Install Plugin from Disk 更新，随后重启 IDEA。已有批次目录可以继续保留。
 
 右键通知区域图标 → Exit Codex to IDEA 可退出后台监听。取消自启时，用 Win+R 打开 `shell:startup`，删除 Start Codex to IDEA.lnk。IDEA 插件可在 Settings → Plugins 卸载，手工改绑的 Alt+Shift+R 可在 Keymap 恢复。
 

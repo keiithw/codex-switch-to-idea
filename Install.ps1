@@ -1,9 +1,7 @@
-param([Parameter(Mandatory)][string[]]$ProjectPath)
+param([string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }))
 $ErrorActionPreference = 'Stop'
-# Verify the selected project roots before installing the login startup entry.
-foreach ($project in $ProjectPath) {
-    if (!(Test-Path -LiteralPath $project -PathType Container)) { throw "Project directory not found: $project" }
-}
+# Store the recording rule in the global Codex home, alongside existing global instructions.
+New-Item -ItemType Directory -Path $CodexHome -Force | Out-Null
 $script = Join-Path $PSScriptRoot 'Switch-CodexToIdea.ps1'
 if (!(Test-Path -LiteralPath $script)) { throw 'Switch-CodexToIdea.ps1 not found.' }
 # Keep the runtime at the same location used by the IDEA plugin.
@@ -17,9 +15,7 @@ foreach ($name in @('Switch-CodexToIdea.ps1', 'Review-CodexBatch.ps1', 'Install-
         Copy-Item -LiteralPath $source -Destination $target -Force
     }
 }
-foreach ($project in $ProjectPath) {
-    & (Join-Path $runtime 'Install-AgentRule.ps1') -ProjectPath $project -ToolDirectory $runtime
-}
+& (Join-Path $runtime 'Install-AgentRule.ps1') -CodexHome $CodexHome -ToolDirectory $runtime
 $script = Join-Path $runtime 'Switch-CodexToIdea.ps1'
 $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $arguments = '-NoProfile -STA -WindowStyle Hidden -File "' + $script + '"'

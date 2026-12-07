@@ -1,16 +1,16 @@
 param(
-    [Parameter(Mandatory)][string]$ProjectPath,
+    [Parameter(Mandatory)][string]$CodexHome,
     [Parameter(Mandatory)][string]$ToolDirectory
 )
 $ErrorActionPreference = 'Stop'
-$project = (Resolve-Path -LiteralPath $ProjectPath).Path
-if (!(Test-Path -LiteralPath $project -PathType Container)) { throw 'ProjectPath must be a directory.' }
+$homeDirectory = (Resolve-Path -LiteralPath $CodexHome).Path
+if (!(Test-Path -LiteralPath $homeDirectory -PathType Container)) { throw 'CodexHome must be a directory.' }
 $review = Join-Path ([IO.Path]::GetFullPath($ToolDirectory)) 'Review-CodexBatch.ps1'
 if (!(Test-Path -LiteralPath $review -PathType Leaf)) { throw 'Review-CodexBatch.ps1 not found.' }
 if ($review.Contains("'") -or $review.Contains([char]10) -or $review.Contains([char]13)) {
     throw 'ToolDirectory contains unsupported characters.'
 }
-$file = Join-Path $project 'AGENTS.md'
+$file = Join-Path $homeDirectory 'AGENTS.md'
 $encoding = [Text.UTF8Encoding]::new($false, $true)
 $existing = ''
 if (Test-Path -LiteralPath $file) { $existing = [IO.File]::ReadAllText($file, $encoding) }
