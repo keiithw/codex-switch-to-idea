@@ -81,6 +81,8 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --statu
 
 批次存在脚本旁的 `review-batches`。其中包含源码快照，应留在本机。共享批次由 Hooks 的参与列表决定，与 Codex Last turn 的范围可能不同。Git 子模块和特殊编码未完整验证，暂存区内容不会作为独立审批对象。
 
+大量文件通过 NUL 分隔的标准输入导出，避免 Windows 命令行长度限制。Finish 会先保存 `pending-finish.json` 固定结束树，导出失败后的重试复用这份结束内容。旧版失败批次没有保存结束树时，首次修复重试只能使用原基线与重试时的工作区内容。
+
 ## 更新、退出与卸载
 
 更新前退出通知区域的 Codex to IDEA，再替换脚本，重新运行 Install.ps1。插件通过 Install Plugin from Disk 更新，随后重启 IDEA。已有批次目录可以继续保留。

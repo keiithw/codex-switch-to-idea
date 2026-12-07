@@ -19,13 +19,45 @@ function New-ReviewTree {
     Invoke-ReviewGit @('write-tree')
 }
 
+function Invoke-ReviewGitProcess([string[]]$Arguments, [string]$InputData) {
+    # Stream path lists as UTF-8/NUL data instead of expanding them into Windows command arguments.
+    $start = [Diagnostics.ProcessStartInfo]::new((Get-Command git -CommandType Application | Select-Object -First 1).Source)
+    $start.WorkingDirectory = $script:root
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($InputData)
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.Close()
+        $process.WaitForExit()
+        $output = $outputTask.GetAwaiter().GetResult()
+        $failure = $errorTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { throw "Git $($Arguments[0]) failed: $failure" }
+        return $output
+    }
+    finally {
+        if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
 function Export-ReviewTree([string]$Tree, [string]$Directory) {
     New-Item -ItemType Directory -Path $Directory -Force | Out-Null
     Invoke-ReviewGit @('read-tree', $Tree)
     # checkout-index writes through Git directly and preserves binary bytes.
     $prefix = $Directory.Replace('\', '/') + '/'
     if ($script:changed.Count -gt 0) {
-        Invoke-ReviewGit (@('checkout-index', '--force', "--prefix=$prefix", '--') + $script:changed)
+        $inputData = ($script:changed -join [char]0) + [char]0
+        Invoke-ReviewGitProcess @('checkout-index', '--force', "--prefix=$prefix", '-z', '--stdin') $inputData | Out-Null
     }
 }
 
@@ -75,20 +107,34 @@ try {
     }
     else {
         if (Test-Path -LiteralPath $manifest) { throw 'Batch is already finished.' }
-        $tree = New-ReviewTree
+        # Pin the end tree before exporting. A retry must not include later worktree edits.
+        $pending = Join-Path $state 'pending-finish.json'
+        if (Test-Path -LiteralPath $pending) {
+            $savedEnd = Get-Content -LiteralPath $pending -Raw | ConvertFrom-Json
+            if ($savedEnd.Repository -ne $script:root -or $savedEnd.Baseline -ne $baseline.Tree) {
+                throw 'Pending snapshot belongs to a different repository or baseline.'
+            }
+            $tree = $savedEnd.Tree
+        }
+        else {
+            $tree = New-ReviewTree
+            @{Repository=$script:root; Baseline=$baseline.Tree; Tree=$tree} |
+                ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding utf8NoBOM
+        }
         # Decode the NUL-delimited path list without Git quoting Unicode names.
         $rawList = Join-Path $state 'changed.bin'
-        $git = (Get-Command git -CommandType Application | Select-Object -First 1).Source
-        $proc = Start-Process $git -WorkingDirectory $script:root -ArgumentList "diff --name-only --no-renames -z $($baseline.Tree) $tree" -RedirectStandardOutput $rawList -NoNewWindow -Wait -PassThru
-        if ($proc.ExitCode -ne 0) { throw 'Git could not list the batch changes.' }
-        $script:changed = @([IO.File]::ReadAllText($rawList).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))
+        $rawPaths = Invoke-ReviewGitProcess @('diff', '--name-only', '--no-renames', '-z', $baseline.Tree, $tree) ''
+        [IO.File]::WriteAllText($rawList, $rawPaths, [Text.UTF8Encoding]::new($false))
+        $script:changed = @($rawPaths.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))
         foreach ($side in @(@{Tree=$baseline.Tree; Directory=$before}, @{Tree=$tree; Directory=$after})) {
             # Deleted and newly created files exist on only one side.
             $list = @($script:changed)
-            $script:changed = @($list | Where-Object {
-                & git -C $script:root cat-file -e "$($side.Tree):$_" 2>$null
-                $LASTEXITCODE -eq 0
-            })
+            $treePaths = Invoke-ReviewGitProcess @('ls-tree', '-r', '--name-only', '-z', $side.Tree) ''
+            $present = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($path in $treePaths.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) {
+                $null = $present.Add($path)
+            }
+            $script:changed = @($list | Where-Object { $present.Contains($_) })
             Export-ReviewTree $side.Tree $side.Directory
             $script:changed = $list
         }
