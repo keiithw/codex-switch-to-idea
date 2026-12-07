@@ -18,7 +18,7 @@ if (!(Test-Path -LiteralPath $script)) { throw 'Switch-CodexToIdea.ps1 not found
 # Keep the runtime at the same location used by the IDEA plugin.
 $runtime = Join-Path $env:LOCALAPPDATA 'CodexSwitch2IDEA'
 New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-foreach ($name in @('Switch-CodexToIdea.ps1', 'Review-CodexBatch.ps1', 'codex-batch-hooks.py', 'codex-ding-notify.py', 'setup-hooks.py')) {
+foreach ($name in @('Switch-CodexToIdea.ps1', 'Review-CodexBatch.ps1', 'codex-batch-hooks.py', 'codex-ding-notify.py', 'setup-hooks.py', 'check-install.py', 'INSTALL-CHECK.md')) {
     $source = Join-Path $PSScriptRoot $name
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Installation file missing: $name" }
     $target = Join-Path $runtime $name
@@ -50,3 +50,7 @@ if (!$running) {
 }
 Write-Output 'Installed login startup. Start IDEA before using O/D. Install the IDEA plugin ZIP and restart IDEA to use R.'
 Write-Output 'Open Codex Settings > Hooks (CLI: /hooks), review and trust the new commands before use.'
+# Diagnose the installed state without trusting hooks, pressing keys, or sending a DING.
+Start-Sleep -Seconds 2
+& $python -X utf8 (Join-Path $runtime 'check-install.py') --runtime $runtime --codex-home $CodexHome
+if ($LASTEXITCODE -ne 0) { Write-Warning 'Installation diagnostics found failures. See installation-check.json and INSTALL-CHECK.md.' }
