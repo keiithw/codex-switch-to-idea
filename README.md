@@ -6,7 +6,7 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
 2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
-3. IDEA 2025.3 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.3.zip`，重启 IDEA。
+3. IDEA 2025.3 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.4.zip`，重启 IDEA。
 4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 
 需要 Windows PowerShell 5.1、Python 3.10+、PowerShell 7、Git 和 IntelliJ IDEA。请确保 `python.exe`、`pwsh.exe` 和 `git.exe` 在 PATH 中可执行。插件当前兼容 IDEA 2025.3（253），其他版本尚未验证。
@@ -50,7 +50,7 @@ Hooks 默认写入 `%USERPROFILE%\.codex\hooks.json`；设置了 `CODEX_HOME` �
 
 O 和 D 由后台脚本监听，安装后登录 Windows 自动启动。运行中退出时暂不自动拉起。先启动 IDEA，再使用跳转功能。
 
-R 由 IDEA 插件提供。0.4.3 会在启动时绑定当前键位表，如果 Alt+Shift+R 已分配给其他 IDEA 动作，会将该组合改绑到本工具。
+R 由 IDEA 插件提供。0.4.4 会在启动时绑定当前键位表，如果 Alt+Shift+R 已分配给其他 IDEA 动作，会将该组合改绑到本工具。
 
 ## 行内审查
 
@@ -62,6 +62,7 @@ R 由 IDEA 插件提供。0.4.3 会在启动时绑定当前键位表，如果 Al
 - 所有块处理完成后工具栏消失。
 - Completed 表示本次审查已处理的块数。
 - 内容与批次结束快照不一致时显示只读快照。代码发生后续编辑时，回撤会检查匹配情况。
+- 0.4.4 在打开源码和执行 × 前检查分支及结束时的 HEAD。切分支或后来提交后，旧批次转为只读快照；缺少版本信息的旧批次同样只读。标记为分支冲突的批次不能用于正常审查。
 - 文件新增、删除支持文件级回撤。原型按 UTF-8 文本恢复删除文件，原字节、换行和特殊编码不保证原样恢复。
 - 审查状态目前保留在当前会话内，重新打开批次会重新开始。
 
@@ -83,6 +84,10 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --statu
 
 大量文件通过 NUL 分隔的标准输入导出，避免 Windows 命令行长度限制。Finish 会先保存 `pending-finish.json` 固定结束树，导出失败后的重试复用这份结束内容。旧版失败批次没有保存结束树时，首次修复重试只能使用原基线与重试时的工作区内容。
 
+分支边界：基线和结束内容记录分支名、HEAD。独立的 `git switch` 或经确认的分支 checkout 不触发代码基线；第一次真正编辑前才捕获。批次期间切分支、重写历史或缺少旧版分支信息时，旧批次标记为 `branch-conflict.json` 并退出审查列表，保留诊断快照。下一次编辑在当前分支创建新基线，仍活动的写入会话继续加入新批次。同分支普通提交可以完成快照。
+
+切换前没有完成的改动不能自动精确拆回原任务。一次复杂 Shell 中同时切分支和写代码时，Hooks 无法在两步之间记录，批次会被分支检查隔离。源码不会因这些检查被回撤或切换分支。
+
 ## 更新、退出与卸载
 
 更新前退出通知区域的 Codex to IDEA，再替换脚本，重新运行 Install.ps1。插件通过 Install Plugin from Disk 更新，随后重启 IDEA。已有批次目录可以继续保留。
@@ -94,7 +99,7 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --statu
 ## 故障处理
 
 - O / D 没响应，先运行安装目录下 Start Codex to IDEA.lnk；检查 startup-error.log。启动报快捷键占用时，关闭冲突程序后重试。
-- R 没响应，检查 IDEA 已加载 0.4.3 并完成重启，菜单 Tools → Review Latest Codex Batch 也可触发。
+- R 没响应，检查 IDEA 已加载 0.4.4 并完成重启，菜单 Tools → Review Latest Codex Batch 也可触发。
 - 悬停跳转失效时，可复制绝对路径后按 O。支持 `C:\Projects\Example.java:42:8`。
 - Codex 对自定义协议链接的唤起尚未验证成功，使用上述快捷键。
 - 没有新批次，先检查 Codex Hooks 信任状态，再运行上面的 --status，确认是否还有其他写入会话或 Finish 失败；失败详情也记录在 hook-sessions.sqlite。不要直接删除仍活动的列表。

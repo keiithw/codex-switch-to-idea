@@ -66,8 +66,8 @@ def discover(cwd):
     return sorted(root for root in roots if root)
 
 
-def read_only_command(command):
-    """Recognize simple read commands only; arbitrary scripts cannot be proven read-only."""
+def skip_batch_command(command, cwd=None):
+    """Recognize simple reads and explicit branch switches; unknown scripts may write code."""
     if not command or re.search(r'[\r\n;&|><`$(){}]', command):
         return False
     try:
@@ -81,10 +81,19 @@ def read_only_command(command):
     name = Path(words[0]).stem.lower()
     if name == 'git':
         args = words[1:]
+        git_cwd = cwd
         if args[:1] == ['-C'] and len(args) > 2:
+            git_cwd = str(Path(cwd or os.curdir) / args[1].strip('"'))
             args = args[2:]
         forbidden = ('--output', '--ext-diff', '--textconv', '--open-files-in-pager')
-        return bool(args) and args[0] in ('status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'ls-tree') \
+        # A pure branch checkout establishes a new context; the first subsequent code write captures its baseline.
+        branch_change = bool(args) and args[0] == 'switch'
+        if args[:1] == ['checkout'] and len(args) == 2 and git_cwd and not args[1].startswith('-'):
+            # checkout also restores files; exclude it only after verifying the argument is a local branch.
+            branch_change = subprocess.run(['git', '-C', git_cwd, 'show-ref', '--verify', '--quiet',
+                                             'refs/heads/' + args[1].strip('"')],
+                                            capture_output=True, timeout=20).returncode == 0
+        return bool(args) and (branch_change or args[0] in ('status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'ls-tree')) \
             and not any(word.startswith(forbidden) for word in args)
     if name in ('rg', 'grep', 'findstr'):
         return not any(word.startswith(('--pre', '--hostname-bin')) for word in words[1:])
@@ -100,7 +109,7 @@ def write_repositories(payload):
     command = arguments.get('command', arguments.get('cmd', ''))
     cwd = arguments.get('workdir') or payload['cwd']
     if tool in ('Bash', 'exec_command'):
-        return [] if read_only_command(command) else discover(cwd)
+        return [] if skip_batch_command(command, cwd) else discover(cwd)
     if tool in ('apply_patch', 'Edit', 'Write'):
         patch = command or arguments.get('input', arguments.get('patch', ''))
         paths = re.findall(r'^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$', patch, re.MULTILINE)
@@ -133,7 +142,50 @@ def snapshot(home, settings, action, repo, batch):
     # PowerShell scripts can return a success exit code after a terminating error, so verify the artifact.
     expected = directory / ('baseline.json' if action == 'Start' else 'review.json')
     if result.returncode != 0 or not expected.is_file():
+        if (directory / 'branch-conflict.json').is_file():
+            raise BranchScopeChanged('Batch branch identity changed: ' + batch)
         raise RuntimeError(f'{action} failed for {repo}. Batch {batch}; snapshot artifact missing or process failed.')
+
+
+class BranchScopeChanged(RuntimeError):
+    """Signals that the original branch boundary can no longer be verified."""
+
+
+def scope_matches(home, row):
+    folder = home / 'review-batches' / row['batch']
+    if (folder / 'branch-conflict.json').exists():
+        return False
+    baseline = json.loads((folder / 'baseline.json').read_text(encoding='utf-8-sig'))
+    if not baseline.get('Head') or not baseline.get('Branch'):
+        return False
+    branch = subprocess.check_output(['git', '-C', row['repo'], 'rev-parse', '--abbrev-ref', 'HEAD'], text=True).strip()
+    if branch != baseline['Branch']:
+        return False
+    if branch == 'HEAD':
+        head = subprocess.check_output(['git', '-C', row['repo'], 'rev-parse', 'HEAD'], text=True).strip()
+        return head == baseline['Head']
+    return subprocess.run(['git', '-C', row['repo'], 'merge-base', '--is-ancestor', baseline['Head'], 'HEAD'],
+                          capture_output=True, timeout=20).returncode == 0
+
+
+def invalidate_batch(db, home, row, clear_members=True):
+    # Preserve evidence but remove the normal review entry point, preventing accidental code rollback.
+    folder = home / 'review-batches' / row['batch']
+    marker = folder / 'branch-conflict.json'
+    if not marker.exists():
+        marker.write_text(json.dumps({'Reason': 'Branch or HEAD identity changed, or legacy identity is unavailable.'}),
+                          encoding='utf-8')
+    manifest = folder / 'review.json'
+    if manifest.exists():
+        manifest.replace(folder / 'invalid-review.json')
+    participants = [dict(item) for item in db.execute('SELECT * FROM members WHERE repo=?', (row['repo'],))]
+    (folder / 'hook-sessions.json').write_text(json.dumps(participants, indent=2), encoding='utf-8')
+    audit(db, 'scope-invalidated', row['repo'], row['batch'])
+    if clear_members:
+        db.execute('DELETE FROM members WHERE repo=?', (row['repo'],))
+        db.execute('DELETE FROM batches WHERE repo=?', (row['repo'],))
+    else:
+        db.execute("UPDATE batches SET phase='scope-conflict' WHERE repo=?", (row['repo'],))
 
 
 def finish_batch(db, home, settings, row):
@@ -151,6 +203,9 @@ def finish_batch(db, home, settings, row):
         audit(db, 'finished', repo, batch, detail=str(len(participants)))
         db.execute('DELETE FROM members WHERE repo=?', (repo,))
         db.execute('DELETE FROM batches WHERE repo=?', (repo,))
+    except BranchScopeChanged:
+        invalidate_batch(db, home, row)
+        raise
     except Exception as error:
         db.execute("UPDATE batches SET phase='finish-failed', error=? WHERE repo=?", (str(error), repo))
         audit(db, 'finish-failed', repo, batch, detail=str(error))
@@ -169,6 +224,21 @@ def begin(db, home, settings, payload):
                 db.commit()
                 continue
             row = db.execute('SELECT * FROM batches WHERE repo=?', (repo,)).fetchone()
+            if row and row['phase'] == 'finish-failed':
+                # A valid pinned end tree can still be exported even if the checkout has changed since failure.
+                try:
+                    finish_batch(db, home, settings, row)
+                except BranchScopeChanged:
+                    pass
+                row = None
+            carried = []
+            previous = None
+            if row and (row['phase'] == 'scope-conflict' or not scope_matches(home, row)):
+                # Carry still-active participants into a fresh baseline on the current branch.
+                carried = db.execute('SELECT * FROM members WHERE repo=? AND exited IS NULL', (repo,)).fetchall()
+                previous = row
+                invalidate_batch(db, home, row, clear_members=False)
+                row = None
             if row and row['phase'] != 'recording':
                 # A failed finalization must succeed before a new baseline can replace it.
                 finish_batch(db, home, settings, row)
@@ -177,15 +247,23 @@ def begin(db, home, settings, payload):
                 label = hashlib.sha256(repo.encode()).hexdigest()[:8]
                 batch = f'hook-{label}-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}'
                 snapshot(home, settings, 'Start', repo, batch)
+                if previous:
+                    db.execute('DELETE FROM batches WHERE repo=?', (repo,))
+                    db.execute('DELETE FROM members WHERE repo=?', (repo,))
+                    for member in carried:
+                        db.execute('INSERT INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
+                                   (repo, member['session'], member['turn'], now()))
                 db.execute('INSERT INTO batches(repo,batch,started) VALUES(?,?,?)', (repo, batch, now()))
                 audit(db, 'started', repo, batch, session, turn)
             else:
                 batch = row['batch']
-            db.execute('INSERT OR IGNORE INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
-                       (repo, session, turn, now()))
-            audit(db, 'joined', repo, batch, session, turn)
+            inserted = db.execute('INSERT OR IGNORE INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
+                                  (repo, session, turn, now())).rowcount
+            if inserted or previous:
+                audit(db, 'joined', repo, batch, session, turn)
             db.commit()
-            joined.append({'repository': repo, 'batch': batch})
+            if inserted or previous:
+                joined.append({'repository': repo, 'batch': batch})
         except Exception as error:
             # Keep a failed finishing batch so a later call can retry rather than overwrite the baseline.
             db.commit()
@@ -267,6 +345,7 @@ def status(db):
 
 
 def main():
+    sys.stdin.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
     parser.add_argument('--home', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('--status', action='store_true')

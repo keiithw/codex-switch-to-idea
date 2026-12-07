@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>codex.batch.inline.review</id>
   <name>Codex Batch Inline Review</name>
-  <version>0.4.3</version>
+  <version>0.4.4</version>
   <vendor>Local tools</vendor>
   <idea-version since-build="253" until-build="253.*"/>
   <depends>com.intellij.modules.platform</depends>

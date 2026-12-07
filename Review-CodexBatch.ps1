@@ -19,6 +19,30 @@ function New-ReviewTree {
     Invoke-ReviewGit @('write-tree')
 }
 
+function Get-ReviewRevision {
+    return @{Head=(Invoke-ReviewGit @('rev-parse', '--verify', 'HEAD'));
+             Branch=(Invoke-ReviewGit @('rev-parse', '--abbrev-ref', 'HEAD'))}
+}
+
+function Assert-ReviewRevision($Expected, $Observed, [switch]$Exact) {
+    # A batch can span ordinary commits on one branch, but cannot silently span a checkout or history rewrite.
+    $reason = $null
+    if (!$Expected.Head -or !$Expected.Branch) { $reason = 'Legacy batch has no recorded branch identity.' }
+    elseif ($Expected.Branch -ne $Observed.Branch) { $reason = 'Repository branch changed during this batch.' }
+    elseif ($Expected.Head -ne $Observed.Head) {
+        if ($Exact -or $Expected.Branch -eq 'HEAD') { $reason = 'HEAD changed while capturing the snapshot or while detached.' }
+        else {
+            & git -C $script:root merge-base --is-ancestor $Expected.Head $Observed.Head
+            if ($LASTEXITCODE -ne 0) { $reason = 'HEAD moved outside the recorded branch history.' }
+        }
+    }
+    if ($reason) {
+        @{Reason=$reason; Expected=$Expected; Observed=$Observed} | ConvertTo-Json -Depth 5 |
+            Set-Content -LiteralPath (Join-Path $state 'branch-conflict.json') -Encoding utf8NoBOM
+        throw $reason
+    }
+}
+
 function Invoke-ReviewGitProcess([string[]]$Arguments, [string]$InputData) {
     # Stream path lists as UTF-8/NUL data instead of expanding them into Windows command arguments.
     $start = [Diagnostics.ProcessStartInfo]::new((Get-Command git -CommandType Application | Select-Object -First 1).Source)
@@ -82,6 +106,7 @@ else {
 $before = Join-Path $state 'before'
 $after = Join-Path $state 'after'
 if ($Action -eq 'Open') {
+    if (Test-Path -LiteralPath (Join-Path $state 'branch-conflict.json')) { throw 'Batch scope changed; this snapshot is not available for code review.' }
     if (-not (Test-Path -LiteralPath $manifest)) { throw 'Finish the batch before opening it.' }
     $review = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     if ($review.Files.Count -eq 0) { throw 'The batch contains no changes.' }
@@ -100,8 +125,10 @@ try {
     $env:GIT_OBJECT_DIRECTORY = Join-Path $state 'objects'
     $env:GIT_ALTERNATE_OBJECT_DIRECTORIES = $gitObjects
     if ($Action -eq 'Start') {
+        $revision = Get-ReviewRevision
         $tree = New-ReviewTree
-        @{Repository=$script:root; Objects=$gitObjects; Tree=$tree} |
+        Assert-ReviewRevision $revision (Get-ReviewRevision) -Exact
+        @{Repository=$script:root; Objects=$gitObjects; Tree=$tree; Head=$revision.Head; Branch=$revision.Branch} |
             ConvertTo-Json | Set-Content -LiteralPath $meta -Encoding utf8NoBOM
         Write-Output $meta
     }
@@ -114,12 +141,19 @@ try {
             if ($savedEnd.Repository -ne $script:root -or $savedEnd.Baseline -ne $baseline.Tree) {
                 throw 'Pending snapshot belongs to a different repository or baseline.'
             }
+            # A pinned end tree remains valid after later branch changes only if its own identity was recorded.
+            Assert-ReviewRevision $baseline $savedEnd
             $tree = $savedEnd.Tree
+            $endRevision = $savedEnd
         }
         else {
+            $revision = Get-ReviewRevision
+            Assert-ReviewRevision $baseline $revision
             $tree = New-ReviewTree
-            @{Repository=$script:root; Baseline=$baseline.Tree; Tree=$tree} |
+            Assert-ReviewRevision $revision (Get-ReviewRevision) -Exact
+            @{Repository=$script:root; Baseline=$baseline.Tree; Tree=$tree; Head=$revision.Head; Branch=$revision.Branch} |
                 ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding utf8NoBOM
+            $endRevision = $revision
         }
         # Decode the NUL-delimited path list without Git quoting Unicode names.
         $rawList = Join-Path $state 'changed.bin'
@@ -138,7 +172,8 @@ try {
             Export-ReviewTree $side.Tree $side.Directory
             $script:changed = $list
         }
-        @{Files=$script:changed; Baseline=$baseline.Tree; End=$tree} |
+        @{Files=$script:changed; Baseline=$baseline.Tree; End=$tree; Branch=$baseline.Branch; Head=$baseline.Head;
+          EndHead=$endRevision.Head; EndBranch=$endRevision.Branch} |
             ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
         Write-Output $manifest
     }

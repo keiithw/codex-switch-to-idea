@@ -78,6 +78,9 @@ public final class ReviewBatchAction extends DumbAwareAction {
     }
 
     private static Review load(Project project, Path batch) throws Exception {
+        if (Files.exists(batch.resolve("branch-conflict.json"))) {
+            throw new IOException("This batch crossed a branch boundary and is retained for diagnostics only.");
+        }
         Gson gson = new Gson();
         Baseline baseline = gson.fromJson(Files.readString(batch.resolve("baseline.json")), Baseline.class);
         Manifest manifest = gson.fromJson(Files.readString(batch.resolve("review.json")), Manifest.class);
@@ -95,7 +98,8 @@ public final class ReviewBatchAction extends DumbAwareAction {
             String after = readText(afterPath);
             if (before == null || after == null) continue;
             boolean bothSides = Files.isRegularFile(beforePath) && Files.isRegularFile(afterPath);
-            FileChange file = new FileChange(repository.resolve(path), before, after, bothSides, Files.isRegularFile(afterPath));
+            FileChange file = new FileChange(repository, repository.resolve(path), before, after, bothSides,
+                    Files.isRegularFile(afterPath), manifest.EndBranch(), manifest.EndHead());
 
             // Keep whole-file additions and deletions visible alongside ordinary edit hunks.
             if (!bothSides) {
@@ -140,8 +144,13 @@ public final class ReviewBatchAction extends DumbAwareAction {
     /** Binds a batch to the repository containing the live files. */
     private record Baseline(String Repository) {}
 
-    /** Lists the relative paths included by the batch exporter. */
-    private record Manifest(List<String> Files) {}
+    /**
+     * Lists exported paths and the Git revision captured when the batch ended.
+     * @param Files relative paths included in the batch
+     * @param EndBranch branch name, or HEAD for a detached checkout
+     * @param EndHead exact commit at the snapshot endpoint
+     */
+    private record Manifest(List<String> Files, String EndBranch, String EndHead) {}
 
     /** Holds the before and after text and the last expected live document contents. */
     private static final class FileChange {
@@ -150,10 +159,20 @@ public final class ReviewBatchAction extends DumbAwareAction {
         final String after;
         final boolean bothSides;
         final boolean hasAfter;
+        /** Git root used to validate the currently checked-out branch before editing live files. */
+        final Path repository;
+        /** Branch identity from the completed snapshot; absent in legacy batches. */
+        final String endBranch;
+        /** Exact HEAD at capture time; prevents applying decisions after a later checkout or reset. */
+        final String endHead;
         String expected;
         LightVirtualFile snapshot;
 
-        FileChange(Path path, String before, String after, boolean bothSides, boolean hasAfter) {
+        FileChange(Path repository, Path path, String before, String after, boolean bothSides, boolean hasAfter,
+                   String endBranch, String endHead) {
+            this.repository = repository;
+            this.endBranch = endBranch;
+            this.endHead = endHead;
             this.path = path;
             this.before = before;
             this.after = after;
@@ -226,6 +245,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
             Document document = actual == null ? null : FileDocumentManager.getInstance().getDocument(actual);
             // Open the live file only if it belongs to this project and still matches the batch.
             boolean live = file.bothSides && document != null
+                    && matchesBatchRevision(file)
                     && ProjectFileIndex.getInstance(project).isInContent(actual)
                     && document.getText().equals(file.expected);
             VirtualFile target = live ? actual : snapshot(file, actual);
@@ -332,6 +352,40 @@ public final class ReviewBatchAction extends DumbAwareAction {
             show();
         }
 
+        private boolean matchesBatchRevision(FileChange file) {
+            // Legacy batches remain available as snapshots, but cannot reverse unverified live code.
+            return file.endBranch != null && file.endHead != null
+                    && file.endBranch.equals(gitRevision(file.repository, "--abbrev-ref", "HEAD"))
+                    && file.endHead.equals(gitRevision(file.repository, "--verify", "HEAD"));
+        }
+
+        private String gitRevision(Path root, String flag, String ref) {
+            Process process = null;
+            try {
+                // Pass arguments directly and bound the wait so a Git lookup cannot hang the review UI.
+                process = new ProcessBuilder("git", "-C", root.toString(), "rev-parse", flag, ref)
+                        .redirectErrorStream(true).start();
+                if (!process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) || process.exitValue() != 0) return null;
+                return new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).strip();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (IOException unavailable) {
+                return null;
+            } finally {
+                if (process != null && process.isAlive()) process.destroyForcibly();
+                if (process != null) {
+                    try {
+                        process.getInputStream().close();
+                        process.getOutputStream().close();
+                        process.getErrorStream().close();
+                    } catch (IOException ignored) {
+                        // The lookup already failed closed if the native process did not complete.
+                    }
+                }
+            }
+        }
+
         private void revert(Hunk hunk, boolean live) {
             // Reversal reads VFS/project state before entering the write command.
             if (!com.intellij.openapi.application.ApplicationManager.getApplication().isReadAccessAllowed()) {
@@ -339,6 +393,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 return;
             }
             if ("Reverted".equals(hunk.status)) return;
+            if (!matchesBatchRevision(hunk.file)) {
+                Messages.showInfoMessage(project, "The branch or HEAD changed, or this batch has no verified revision. No code changed.",
+                        "Codex Batch Review");
+                return;
+            }
             // Restore whole-file deletions or remove batch-added files only while their current state matches.
             if (!hunk.file.bothSides) {
                 FileChange file = hunk.file;
