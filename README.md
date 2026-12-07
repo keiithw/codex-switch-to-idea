@@ -5,10 +5,11 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 ## 安装
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
-2. 在解压目录打开 PowerShell，运行下方安装命令。安装会自动备份并更新 Codex 全局 AGENTS.md，写入每轮代码修改前 Start、修改及验证后 Finish 的完整规则。
+2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
 3. IDEA 2025.3 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.3.zip`，重启 IDEA。
+4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 
-需要 Windows PowerShell 5.1、Git 和 IntelliJ IDEA。生成批次另需 PowerShell 7。插件当前兼容 IDEA 2025.3（253），其他版本尚未验证。
+需要 Windows PowerShell 5.1、Python 3.10+、PowerShell 7、Git 和 IntelliJ IDEA。请确保 `python.exe`、`pwsh.exe` 和 `git.exe` 在 PATH 中可执行。插件当前兼容 IDEA 2025.3（253），其他版本尚未验证。
 
 安装命令：
 
@@ -18,21 +19,25 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 # .\Install.ps1 -CodexHome 'D:\CodexHome'
 ```
 
-规则默认写入 `%USERPROFILE%\.codex\AGENTS.md`；设置了 `CODEX_HOME` 时使用该目录，也可以通过 `-CodexHome` 指定。运行脚本和批次统一放在 `%LOCALAPPDATA%\CodexSwitch2IDEA`。
+Hooks 默认写入 `%USERPROFILE%\.codex\hooks.json`；设置了 `CODEX_HOME` 时使用该目录，也可以通过 `-CodexHome` 指定。运行脚本和批次统一放在 `%LOCALAPPDATA%\CodexSwitch2IDEA`。
 
-全局 AGENTS.md 原文保留，修改前生成同目录备份，再次安装只更新工具带标记的规则段。规则段使用英文，兼容 Windows PowerShell 5.1 对无 BOM 脚本的读取；AGENTS.md 使用 UTF-8 无 BOM。规则适用于各工作区，每次仍由代理识别当前实际修改的 Git 仓库。
+安装器备份已有 hooks.json，合并本工具的处理器并保留其他 Hooks；重复安装更新本工具的配置。快照处理命令会在同步回调中等待基线完成，避免代码先写入。Hooks 的信任由 Codex 管理，安装器不会代替用户信任命令。
 
-规则要求代理实际调用以下脚本，Start / Finish 是脚本参数：
+旧版迁移：本版本通过 Hooks 记录批次，安装器不再写入 AGENTS.md。此前安装过规则的用户，请备份全局 AGENTS.md，并删除其中的 `项目代码改动批次自动记录` 一节，或删除 `codex-switch-to-idea:batch-recording:start/end` 标记之间的旧规则段，避免代理再次手动启动同一仓库的批次。
+
+信任后先做一次小改动，等所有参与写入的聊天结束，在 IDEA 按 Alt+Shift+R 查看新批次。如果 Hooks 列表没有刷新，可重启 Codex 后检查配置来源、命令和信任状态。
+
+## 可选的 Ding 完成通知
+
+先安装并登录 DWS，再运行：
 
 ```powershell
-$review = "$env:LOCALAPPDATA\CodexSwitch2IDEA\Review-CodexBatch.ps1"
-# 在 PowerShell 7 中执行，repo 使用实际修改代码的 Git 根目录。
-& $review Start $repo $batch
-# 本轮修改和验证完成后：
-& $review Finish $repo $batch
+.\Install.ps1 -EnableDing
 ```
 
-安装后开启新会话以加载 Codex 全局 AGENTS.md，现有会话应明确要求重新读取全局文件。该规则驱动代理记录批次，IDEA 本身不会自动捕获 Codex 的每轮编辑。
+安装器读取 DWS 当前账号，配置应用内 DING 给登录用户本人。会话每轮正常 `Stop` 时发送“Codex 会话《标题》本轮已完成”，按会话 ID 和回合 ID 去重。中断和会话关闭不发送完成通知，发送状态不明确时不自动重发。该新通知命令也需要在 Codex Hooks 界面审阅并信任。
+
+标题优先读取本机 Codex 状态库，读取不到时使用会话 ID；状态库结构变动可能影响标题识别。个人接收人配置只保存在安装目录，发送命令读取 DWS 的现有登录态。更新安装时省略 EnableDing 会保留已有通知配置。
 
 ## 快捷键
 
@@ -62,25 +67,25 @@ R 由 IDEA 插件提供。0.4.3 会在启动时绑定当前键位表，如果 Al
 
 ## 批次如何生成
 
-安装器写入的 AGENTS.md 规则要求代理自动执行 Start / Finish 标记批次边界。下面命令也可手动运行。文件开始前已有的编辑作为基线。两次标记之间所有工作区编辑都会计入批次，因此期间应避免混入其他任务。
+`UserPromptSubmit` 不加入写入列表。`PreToolUse` 在文件编辑或可能写入的 Shell 命令前建立或加入共享快照，已知的简单只读命令不加入。任意脚本无法可靠判断是否只读，因此复杂 Shell 会保守计入。编辑补丁根据目标路径定位仓库；Shell 在多仓库工作区运行时可能覆盖其直接子仓库。
 
-在 PowerShell 7 中运行，仓库路径和批次名替换为自己的值：
+每个仓库维护独立的“会话 ID + 回合 ID”列表。A、B 同时写入同一仓库时共用基线，A 结束先移出列表，B 还在则快照继续。最后一位退出、列表归零时才执行 Finish。中断或会话关闭通过本机队列安排收尾，未收到终止事件的异常退出可能留在列表内，不能仅凭无输出就自动移除。
+
+查看活动批次和会话列表：
 
 ```powershell
-$review = 'C:\Tools\CodexSwitch2IDEA\Review-CodexBatch.ps1'
-$repo = 'C:\Projects\my-project'
-& $review Start $repo change-001
-# 让 Codex 完成本轮编辑
-& $review Finish $repo change-001
+python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --status
 ```
 
-回到 IDEA 按 Alt+Shift+R 开始行内审查。或者让 Codex 代执行开始与结束命令。
+批次关闭后，回到对应 IDEA 项目按 Alt+Shift+R 开始审查。相同仓库里的人工编辑也可能进入该时间段的快照。空改动批次不替换最新可审查结果。启用 Hooks 后不要再为同一仓库手动 Start / Finish。
 
-批次存在脚本旁的 `review-batches`。其中包含源码快照，应留在本机。工具尚未自动连接 Codex Last turn。Git 子模块和特殊编码未完整验证，暂存区内容不会作为独立审批对象。
+批次存在脚本旁的 `review-batches`。其中包含源码快照，应留在本机。共享批次由 Hooks 的参与列表决定，与 Codex Last turn 的范围可能不同。Git 子模块和特殊编码未完整验证，暂存区内容不会作为独立审批对象。
 
 ## 更新、退出与卸载
 
 更新前退出通知区域的 Codex to IDEA，再替换脚本，重新运行 Install.ps1。插件通过 Install Plugin from Disk 更新，随后重启 IDEA。已有批次目录可以继续保留。
+
+更新 Hooks 后到 Codex Settings → Hooks 检查信任状态。卸载 Hooks 时仅移除本工具命令（或标记 `codex-switch-to-idea:shared-batch`、`codex-switch-to-idea:completion-ding`）对应的处理器，保留其他 Hooks。应先等活动快照收尾，再删除运行目录。
 
 右键通知区域图标 → Exit Codex to IDEA 可退出后台监听。取消自启时，用 Win+R 打开 `shell:startup`，删除 Start Codex to IDEA.lnk。IDEA 插件可在 Settings → Plugins 卸载，手工改绑的 Alt+Shift+R 可在 Keymap 恢复。
 
@@ -90,6 +95,7 @@ $repo = 'C:\Projects\my-project'
 - R 没响应，检查 IDEA 已加载 0.4.3 并完成重启，菜单 Tools → Review Latest Codex Batch 也可触发。
 - 悬停跳转失效时，可复制绝对路径后按 O。支持 `C:\Projects\Example.java:42:8`。
 - Codex 对自定义协议链接的唤起尚未验证成功，使用上述快捷键。
+- 没有新批次，先检查 Codex Hooks 信任状态，再运行上面的 --status，确认是否还有其他写入会话或 Finish 失败；失败详情也记录在 hook-sessions.sqlite。不要直接删除仍活动的列表。
 
 ## 开发
 

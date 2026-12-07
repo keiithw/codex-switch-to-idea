@@ -1,13 +1,24 @@
-param([string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }))
+param(
+    [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }),
+    [switch]$EnableDing
+)
 $ErrorActionPreference = 'Stop'
-# Store the recording rule in the global Codex home, alongside existing global instructions.
+# Resolve runtime dependencies before changing the installed files.
+$python = (Get-Command python.exe -ErrorAction Stop).Source
+$pythonPath = & $python -c 'import sys; print(sys.executable)'
+if ($LASTEXITCODE -ne 0) { throw 'Python 3.10 or newer is required.' }
+$python = ($pythonPath | Select-Object -Last 1).Trim()
+& $python -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)'
+if ($LASTEXITCODE -ne 0) { throw 'Python 3.10 or newer is required.' }
+$pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+$dws = if ($EnableDing) { (Get-Command dws.exe -ErrorAction Stop).Source } else { $null }
 New-Item -ItemType Directory -Path $CodexHome -Force | Out-Null
 $script = Join-Path $PSScriptRoot 'Switch-CodexToIdea.ps1'
 if (!(Test-Path -LiteralPath $script)) { throw 'Switch-CodexToIdea.ps1 not found.' }
 # Keep the runtime at the same location used by the IDEA plugin.
 $runtime = Join-Path $env:LOCALAPPDATA 'CodexSwitch2IDEA'
 New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-foreach ($name in @('Switch-CodexToIdea.ps1', 'Review-CodexBatch.ps1', 'Install-AgentRule.ps1')) {
+foreach ($name in @('Switch-CodexToIdea.ps1', 'Review-CodexBatch.ps1', 'codex-batch-hooks.py', 'codex-ding-notify.py', 'setup-hooks.py')) {
     $source = Join-Path $PSScriptRoot $name
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Installation file missing: $name" }
     $target = Join-Path $runtime $name
@@ -15,7 +26,11 @@ foreach ($name in @('Switch-CodexToIdea.ps1', 'Review-CodexBatch.ps1', 'Install-
         Copy-Item -LiteralPath $source -Destination $target -Force
     }
 }
-& (Join-Path $runtime 'Install-AgentRule.ps1') -CodexHome $CodexHome -ToolDirectory $runtime
+$setup = @('-X', 'utf8', (Join-Path $runtime 'setup-hooks.py'), '--codex-home', $CodexHome,
+    '--runtime', $runtime, '--powershell', $pwsh)
+if ($EnableDing) { $setup += @('--enable-ding', '--dws', $dws) }
+& $python @setup
+if ($LASTEXITCODE -ne 0) { throw 'Hooks configuration failed.' }
 $script = Join-Path $runtime 'Switch-CodexToIdea.ps1'
 $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $arguments = '-NoProfile -STA -WindowStyle Hidden -File "' + $script + '"'
@@ -34,3 +49,4 @@ if (!$running) {
     Start-Process $exe -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardError (Join-Path $runtime 'startup-error.log')
 }
 Write-Output 'Installed login startup. Start IDEA before using O/D. Install the IDEA plugin ZIP and restart IDEA to use R.'
+Write-Output 'Open Codex Settings > Hooks (CLI: /hooks), review and trust the new commands before use.'
