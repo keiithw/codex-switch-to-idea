@@ -1,4 +1,4 @@
-param([string]$CheckReference, [switch]$OpenReference, [switch]$CheckPreview)
+param([string]$CheckReference, [switch]$OpenReference, [switch]$CheckPreview, [int]$HoverX = -1, [int]$HoverY = -1)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms,UIAutomationClient,UIAutomationTypes
 
@@ -32,7 +32,52 @@ function Open-InIdea([string]$Reference) {
     Start-Process -FilePath $idea -ArgumentList $arguments
 }
 
-function Get-CodexPreviewPath([IntPtr]$WindowHandle) {
+function Get-HoveredSourceLine($Editor, [string]$Path, [Drawing.Point]$Point) {
+    $text = $Editor.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+    $document = $text.DocumentRange
+    $preview = $document.GetText(-1) -replace '\s'
+    if (-not $preview) { return }
+
+    # Chromium may omit blank rows or expose only a portion of the document.
+    $lines = [IO.File]::ReadAllLines($Path)
+    $source = ($lines -join '') -replace '\s'
+    $start = $source.IndexOf($preview, [StringComparison]::Ordinal)
+    $previewIsUnique = $start -ge 0 -and $start -eq $source.LastIndexOf($preview, [StringComparison]::Ordinal)
+
+    foreach ($range in $text.GetVisibleRanges()) {
+        foreach ($bounds in $range.GetBoundingRectangles()) {
+            if ($Point.Y -lt $bounds.Top -or $Point.Y -ge $bounds.Bottom) { continue }
+            $fragment = $range.GetText(-1) -replace '\s'
+            if (-not $fragment) { return }
+
+            # Map the displayed segment back to the original source offset.
+            $prefix = $document.Clone()
+            $prefix.MoveEndpointByRange(
+                [Windows.Automation.Text.TextPatternRangeEndpoint]::End,
+                $range,
+                [Windows.Automation.Text.TextPatternRangeEndpoint]::Start)
+            $before = $prefix.GetText(-1) -replace '\s'
+            $offset = $before.Length
+            if ($previewIsUnique -and $preview.StartsWith($before + $fragment, [StringComparison]::Ordinal)) {
+                $offset += $start
+            }
+            else {
+                # A unique segment can still identify a line when the accessible document is incomplete.
+                $offset = $source.IndexOf($fragment, [StringComparison]::Ordinal)
+                if ($offset -lt 0 -or $offset -ne $source.LastIndexOf($fragment, [StringComparison]::Ordinal)) { return }
+            }
+
+            for ($line = 0; $line -lt $lines.Count; $line++) {
+                $length = ($lines[$line] -replace '\s').Length
+                if ($offset -lt $length) { return $line + 1 }
+                $offset -= $length
+            }
+            return
+        }
+    }
+}
+
+function Get-CodexPreviewPath([IntPtr]$WindowHandle, [Drawing.Point]$Point) {
     $root = [Windows.Automation.AutomationElement]::FromHandle($WindowHandle)
     $paneCondition = [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Pane)
@@ -43,7 +88,17 @@ function Get-CodexPreviewPath([IntPtr]$WindowHandle) {
         if ($pane.Current.IsOffscreen -or $pane.Current.AutomationId -notlike 'app-shell-tab-panel-app-shell-tab:*') { continue }
         foreach ($editor in $pane.FindAll([Windows.Automation.TreeScope]::Descendants, $editCondition)) {
             if (-not $editor.Current.IsOffscreen -and $editor.Current.Name -match '^/?(?<path>[A-Za-z]:[\\/][^\r\n]+)$') {
-                $Matches.path
+                $path = $Matches.path
+                if ($pane.Current.BoundingRectangle.Contains($Point.X, $Point.Y)) {
+                    try {
+                        $line = Get-HoveredSourceLine $editor $path $Point
+                        if ($line) { $path = "${path}:$line" }
+                    }
+                    catch {
+                        # The file can still open if the preview changed during inspection.
+                    }
+                }
+                $path
             }
         }
     }
@@ -55,7 +110,7 @@ function Get-CodexPreviewPath([IntPtr]$WindowHandle) {
 if ($CheckPreview) {
     $window = Get-Process ChatGPT,Codex -ErrorAction SilentlyContinue |
         Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-    $path = Get-CodexPreviewPath $window.MainWindowHandle
+    $path = Get-CodexPreviewPath $window.MainWindowHandle ([Drawing.Point]::new($HoverX, $HoverY))
     if (-not $path) { throw 'No file preview found.' }
     Get-IdeaTarget $path
     return
@@ -136,7 +191,7 @@ $tray.Visible = $true
 $hotkey.add_Pressed({
     param([IntPtr]$WindowHandle)
     try {
-        $reference = Get-CodexPreviewPath $WindowHandle
+        $reference = Get-CodexPreviewPath $WindowHandle ([Windows.Forms.Cursor]::Position)
         if (-not $reference) { $reference = [Windows.Forms.Clipboard]::GetText() }
         Open-InIdea $reference
     }
