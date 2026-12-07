@@ -1,0 +1,20 @@
+<idea-plugin>
+  <id>codex.batch.inline.review</id>
+  <name>Codex Batch Inline Review</name>
+  <version>0.4.3</version>
+  <vendor>Local tools</vendor>
+  <idea-version since-build="253" until-build="253.*"/>
+  <depends>com.intellij.modules.platform</depends>
+  <extensions defaultExtensionNs="com.intellij"><postStartupActivity implementation="codex.batchreview.BatchRequestListener"/></extensions>
+  <actions>
+    <action id="Codex.Batch.LatestInlineReview" class="codex.batchreview.LatestBatchAction"
+            text="Review Latest Codex Batch" description="Start inline review of the latest batch for this project">
+      <keyboard-shortcut keymap="$default" first-keystroke="alt shift R"/>
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+    <action id="Codex.Batch.InlineReview" class="codex.batchreview.ReviewBatchAction"
+            text="Open Codex Batch Inline Review" description="Review saved Codex changes in the editor">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+  </actions>
+</idea-plugin>

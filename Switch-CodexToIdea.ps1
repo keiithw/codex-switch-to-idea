@@ -138,21 +138,21 @@ public sealed class CodexIdeaHotkey : NativeWindow, IDisposable
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
-    public event Action<IntPtr> Pressed;
+    public event Action<IntPtr, int> Pressed;
 
     public CodexIdeaHotkey()
     {
         CreateHandle(new CreateParams());
-        if (!RegisterHotKey(Handle, 1, 0x4005, 0x4F))
+        if (!RegisterHotKey(Handle, 1, 0x4005, 0x4F) || !RegisterHotKey(Handle, 2, 0x4005, 0x44))
         {
             DestroyHandle();
-            throw new InvalidOperationException("Alt+Shift+O is already in use.");
+            throw new InvalidOperationException("Alt+Shift+O or Alt+Shift+D is already in use.");
         }
     }
 
     protected override void WndProc(ref Message message)
     {
-        if (message.Msg == 0x0312 && message.WParam.ToInt32() == 1)
+        if (message.Msg == 0x0312 && (message.WParam.ToInt32() == 1 || message.WParam.ToInt32() == 2))
         {
             uint id;
             IntPtr foreground = GetForegroundWindow();
@@ -162,8 +162,9 @@ public sealed class CodexIdeaHotkey : NativeWindow, IDisposable
                 using (var process = System.Diagnostics.Process.GetProcessById((int)id))
                 {
                     if (process.ProcessName.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase)
-                        || process.ProcessName.Equals("Codex", StringComparison.OrdinalIgnoreCase))
-                        { var handler = Pressed; if (handler != null) handler(foreground); }
+                        || process.ProcessName.Equals("Codex", StringComparison.OrdinalIgnoreCase)
+                        || (message.WParam.ToInt32() == 2 && process.ProcessName.Equals("idea64", StringComparison.OrdinalIgnoreCase)))
+                        { var handler = Pressed; if (handler != null) handler(foreground, message.WParam.ToInt32()); }
                 }
             }
             catch (ArgumentException) { }
@@ -173,24 +174,48 @@ public sealed class CodexIdeaHotkey : NativeWindow, IDisposable
 
     public void Dispose()
     {
-        UnregisterHotKey(Handle, 1);
+        UnregisterHotKey(Handle, 1); UnregisterHotKey(Handle, 2);
         DestroyHandle();
     }
 }
 "@
 
+function Open-LatestReviewBatch {
+    $directory = Join-Path $PSScriptRoot 'review-batches'
+    $batch = Get-ChildItem -LiteralPath $directory -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $manifest = Join-Path $_.FullName 'review.json'
+            if (Test-Path -LiteralPath $manifest) {
+                $review = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+                if (@($review.Files).Count -gt 0) {
+                    [pscustomobject]@{ Directory = $_; Finished = (Get-Item -LiteralPath $manifest).LastWriteTimeUtc }
+                }
+            }
+        } | Sort-Object Finished -Descending | Select-Object -First 1
+    if (-not $batch) { throw 'No completed review batch is available.' }
+
+    # Open the snapshots together in IDEA's folder comparison.
+    $idea = Get-Process idea64 -ErrorAction SilentlyContinue |
+        Where-Object Path | Select-Object -First 1 -ExpandProperty Path
+    if (-not $idea) { throw 'Start IntelliJ IDEA before opening a review batch.' }
+    $before = Join-Path $batch.Directory.FullName 'before'
+    $after = Join-Path $batch.Directory.FullName 'after'
+    Start-Process -FilePath $idea -ArgumentList "diff `"$before`" `"$after`""
+}
+
 $hotkey = [CodexIdeaHotkey]::new()
 $tray = [Windows.Forms.NotifyIcon]::new()
 $tray.Icon = [Drawing.SystemIcons]::Application
-$tray.Text = 'Codex to IDEA | Alt+Shift+O'
+$tray.Text = 'Codex to IDEA | Alt+Shift+O / Alt+Shift+D'
 $menu = [Windows.Forms.ContextMenuStrip]::new()
 $quit = $menu.Items.Add('Exit Codex to IDEA')
 $quit.add_Click({ [Windows.Forms.Application]::ExitThread() })
 $tray.ContextMenuStrip = $menu
 $tray.Visible = $true
 $hotkey.add_Pressed({
-    param([IntPtr]$WindowHandle)
+    param([IntPtr]$WindowHandle, [int]$HotkeyId)
     try {
+        if ($HotkeyId -eq 2) { Open-LatestReviewBatch; return }
         $reference = Get-CodexPreviewPath $WindowHandle ([Windows.Forms.Cursor]::Position)
         if (-not $reference) { $reference = [Windows.Forms.Clipboard]::GetText() }
         Open-InIdea $reference
