@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>codex.batch.inline.review</id>
-  <name>Codex Batch Inline Review</name>
-  <version>0.4.9</version>
+  <name>Codex Diff Review</name>
+  <version>0.4.14</version>
   <vendor>Local tools</vendor>
   <description><![CDATA[Preview and review local AI coding changes in IntelliJ IDEA.<p>Windows and companion snapshot scripts required.]]></description>
   <idea-version since-build="253" until-build="253.*"/>
@@ -14,9 +14,22 @@
       <add-to-group group-id="ToolsMenu" anchor="last"/>
     </action>
     <action id="Codex.Batch.InlineReview" class="codex.batchreview.ReviewBatchAction"
-            text="Open Codex Batch Inline Review" description="Review saved Codex changes in the editor">
+            text="Open Codex Diff Review" description="Review saved Codex changes in the editor">
       <keyboard-shortcut keymap="$default" first-keystroke="alt shift B"/>
       <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+    <action id="Codex.OpenFile" class="codex.batchreview.OpenInCodexAction$File"
+            text="Open File in Codex" description="Start a Codex session with the current file and line reference">
+      <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift F11"/>
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+    </action>
+    <action id="Codex.OpenProject" class="codex.batchreview.OpenInCodexAction$Project"
+            text="Open Project in Codex" description="Start a Codex session in the current project directory">
+      <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift P"/>
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
     </action>
   </actions>
 </idea-plugin>

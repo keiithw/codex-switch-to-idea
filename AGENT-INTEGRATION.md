@@ -4,7 +4,7 @@
 
 ## 把这段提示交给 Codex
 
-> 请在当前 Windows 用户下接入 Codex Batch Inline Review。先读取发布目录的 README.md、AGENT-INTEGRATION.md 和 INSTALL-CHECK.md，检查 Git、Python 3.10+、PowerShell 7 和 IDEA 2025.3。检查当前是否有活动批次，等活动批次正常收尾后，从解压目录执行 Install.ps1。合并已有 Hooks，保留其他处理器。使用对应的 Codex Home，省略 EnableDing。安装同目录的 IDEA 插件 ZIP，并重启 IDEA 加载插件。Codex 提示信任时，请让我在 Settings → Hooks 或 CLI 的 /hooks 中亲自核对并信任脚本。信任后在新一轮中对临时 Git 仓库执行下面的自动快照验收。给出仓库路径、批次 ID、review.json 和前后内容的校验证据，分别报告 Hooks 配置、已信任状态、快照和 IDEA 界面结果。已有活动批次只通过生命周期事件收尾。
+> 请在当前 Windows 用户下接入 Codex Diff Review。先读取发布目录的 README.md、AGENT-INTEGRATION.md 和 INSTALL-CHECK.md，检查 Git、Python 3.10+、PowerShell 7 和 IDEA 2025.3。检查当前是否有活动批次，等活动批次正常收尾后，从解压目录执行 Install.ps1。合并已有 Hooks，保留其他处理器。使用对应的 Codex Home，省略 EnableDing。安装同目录的 IDEA 插件 ZIP，并重启 IDEA 加载插件。Codex 提示信任时，请让我在 Settings → Hooks 或 CLI 的 /hooks 中亲自核对并信任脚本。信任后在新一轮中对临时 Git 仓库执行下面的自动快照验收。给出仓库路径、批次 ID、review.json 和前后内容的校验证据，分别报告 Hooks 配置、已信任状态、快照和 IDEA 界面结果。已有活动批次只通过生命周期事件收尾。
 
 ### 自动快照验收
 
