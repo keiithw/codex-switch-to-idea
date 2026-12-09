@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Start','Finish','Open')][string]$Action,
     [Parameter(Mandatory)][string]$Repository,
-    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')][string]$Batch
+    [Parameter(Mandatory)][ValidatePattern('^[\p{L}\p{N}_][\p{L}\p{N}_-]{0,63}$')][string]$Batch
 )
 $ErrorActionPreference = 'Stop'
 

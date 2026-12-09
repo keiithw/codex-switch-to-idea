@@ -1,6 +1,18 @@
 package codex.batchreview;
 
 import com.google.gson.Gson;
+import com.intellij.diff.DiffContentFactory;
+import com.intellij.diff.impl.DiffRequestProcessor;
+import com.intellij.diff.requests.DiffRequest;
+import com.intellij.diff.util.DiffUserDataKeysEx;
+import com.intellij.openapi.actionSystem.CustomShortcutSet;
+import com.intellij.openapi.util.Disposer;
+import com.intellij.ui.treeStructure.Tree;
+import javax.swing.tree.*;
+import java.awt.event.KeyEvent;
+import com.intellij.diff.requests.MessageDiffRequest;
+import com.intellij.diff.requests.SimpleDiffRequest;
+import com.intellij.diff.util.DiffUserDataKeys;
 import com.intellij.diff.comparison.ComparisonManager;
 import com.intellij.diff.comparison.ComparisonPolicy;
 import com.intellij.openapi.actionSystem.AnActionEvent;
@@ -17,7 +29,14 @@ import com.intellij.openapi.progress.EmptyProgressIndicator;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectFileIndex;
+import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.fileTypes.FileTypeManager;
+import com.intellij.ui.components.JBList;
+import com.intellij.ui.components.JBScrollPane;
+import com.intellij.ui.components.JBLabel;
+import com.intellij.ui.JBSplitter;
+import javax.swing.*;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.testFramework.LightVirtualFile;
@@ -37,33 +56,37 @@ public final class ReviewBatchAction extends DumbAwareAction {
     private static final com.intellij.openapi.util.Key<Review> ACTIVE_REVIEW =
             com.intellij.openapi.util.Key.create("codex.batch.review");
 
+    /** Resolves the companion runtime only when the local-app-data environment is available. */
+    static Path runtimeDirectory(String localAppData) {
+        return localAppData == null || localAppData.isBlank() ? null
+                : Path.of(localAppData, "CodexSwitch2IDEA");
+    }
+
     @Override
     public void actionPerformed(AnActionEvent event) {
         Project project = event.getProject();
         if (project == null) return;
         try {
-            Path root = Path.of(System.getenv("LOCALAPPDATA"), "CodexSwitch2IDEA", "review-batches");
+            Path runtime = runtimeDirectory(System.getenv("LOCALAPPDATA"));
+            if (runtime == null) {
+                Messages.showInfoMessage(project, "The local snapshot directory is unavailable.", "Codex Batch Review");
+                return;
+            }
+            Path root = runtime.resolve("review-batches");
             if (!Files.isDirectory(root)) {
                 Messages.showInfoMessage(project, "No saved Codex batches were found.", "Codex Batch Review");
                 return;
             }
-            List<Path> batches;
-            try (Stream<Path> entries = Files.list(root)) {
-                batches = entries.filter(p -> Files.isRegularFile(p.resolve("review.json")))
-                        .sorted(Comparator.comparingLong((Path p) -> p.resolve("review.json").toFile().lastModified()).reversed())
-                        .toList();
-            }
-            if (batches.isEmpty()) {
-                Messages.showInfoMessage(project, "No completed Codex batches were found.", "Codex Batch Review");
+            Path batch = chooseBatch(project, root);
+            if (batch == null) return;
+
+            // Finalization can complete while the chooser is open.
+            if (!Files.isRegularFile(batch.resolve("review.json"))) {
+                Messages.showInfoMessage(project, "A review is not available yet. Reopen the list after the batch finishes.",
+                        "Codex Batch Review");
                 return;
             }
-            String[] names = batches.stream().map(p -> p.getFileName().toString()).toArray(String[]::new);
-            int chosen = Messages.showChooseDialog(project, "Select a saved batch.", "Codex Batch Review",
-                    null, names, names[0]);
-            if (chosen < 0) return;
-
-            // A new review replaces the existing visual decorations in this project.
-            Review next = load(project, batches.get(chosen));
+            Review next = load(project, batch);
             if (next.hunks.isEmpty()) {
                 Messages.showInfoMessage(project, "This batch has no supported text changes.", "Codex Batch Review");
                 return;
@@ -75,6 +98,339 @@ public final class ReviewBatchAction extends DumbAwareAction {
         } catch (Exception error) {
             Messages.showErrorDialog(project, "Could not load the batch: " + error.getMessage(), "Codex Batch Review");
         }
+    }
+
+    private static Path chooseBatch(Project project, Path root) {
+        var batches = new ArrayList<Path>();
+        var batchList = new JBList<String>();
+        var pending = new JToggleButton("Show pending");
+        var clearHistory = new JButton("Clear history...");
+        Runnable refreshBatches = () -> {
+            // Preserve the selected batch when changing the filter, if it is still visible.
+            int selected = batchList.getSelectedIndex();
+            Path previous = selected < 0 ? null : batches.get(selected);
+            try {
+                List<Path> visible = listBatches(root, pending.isSelected());
+                batchList.clearSelection();
+                batches.clear();
+                batches.addAll(visible);
+                batchList.setListData(batches.stream()
+                        .map(batch -> batch.getFileName() + (completed(batch) ? "" : " [review pending]"))
+                        .toArray(String[]::new));
+                int index = batches.indexOf(previous);
+                if (!batches.isEmpty()) batchList.setSelectedIndex(Math.max(0, index));
+            } catch (IOException failure) {
+                Messages.showErrorDialog(project, failure.getMessage(), "Codex Batch Review");
+            }
+        };
+        var fileTree = new Tree(new DefaultMutableTreeNode());
+        batchList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        fileTree.setRootVisible(false);
+        fileTree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
+        var revision = new JBLabel();
+        var dialog = new DialogWrapper(project) {
+            {
+                setTitle("Codex Batch Review");
+                setOKButtonText("Open Inline Review");
+                init();
+                refreshBatches.run();
+            }
+
+            @Override
+            protected JComponent createCenterPanel() {
+                // Let IDEA navigate hunks and continue at the adjacent file on a boundary.
+                var preview = new DiffRequestProcessor(project) {
+                    /** Request for the current file or the current batch status. */
+                    private DiffRequest request = new MessageDiffRequest("Review pending.");
+
+                    @Override
+                    public void updateRequest(boolean force, DiffUserDataKeysEx.ScrollToPolicy policy) {
+                        applyRequest(request, force, policy);
+                    }
+
+                    @Override protected boolean hasNextChange(boolean fromDifferences) {
+                        return adjacentFile(fileTree, 1) != null;
+                    }
+
+                    @Override protected boolean hasPrevChange(boolean fromDifferences) {
+                        return adjacentFile(fileTree, -1) != null;
+                    }
+
+                    @Override protected void goToNextChange(boolean fromDifferences) {
+                        selectFile(fileTree, adjacentFile(fileTree, 1));
+                    }
+
+                    @Override protected void goToPrevChange(boolean fromDifferences) {
+                        selectFile(fileTree, adjacentFile(fileTree, -1));
+                    }
+
+                    void showRequest(DiffRequest next) {
+                        request = next;
+                        updateRequest();
+                    }
+                };
+                Disposer.register(getDisposable(), preview);
+                var previousFile = new JButton("\u2190 Previous file");
+                var nextFile = new JButton("Next file \u2192");
+                previousFile.addActionListener(event -> selectFile(fileTree, adjacentFile(fileTree, -1)));
+                nextFile.addActionListener(event -> selectFile(fileTree, adjacentFile(fileTree, 1)));
+                Runnable updateFileButtons = () -> {
+                    previousFile.setEnabled(adjacentFile(fileTree, -1) != null);
+                    nextFile.setEnabled(adjacentFile(fileTree, 1) != null);
+                };
+                updateFileButtons.run();
+                pending.addActionListener(event -> {
+                    pending.setText(pending.isSelected() ? "Hide pending" : "Show pending");
+                    refreshBatches.run();
+                });
+                clearHistory.addActionListener(event -> {
+                    try {
+                        int archived = archiveHistory(project, root);
+                        if (archived >= 0) {
+                            Messages.showInfoMessage(project, "Batches moved to review-history: " + archived,
+                                    "Clear Review History");
+                        }
+                    } catch (IOException failure) {
+                        Messages.showErrorDialog(project, failure.getMessage(), "Clear Review History");
+                    } finally {
+                        refreshBatches.run();
+                    }
+                });
+                fileTree.addTreeSelectionListener(event -> {
+                    updateFileButtons.run();
+                    if (!(fileTree.getLastSelectedPathComponent() instanceof DefaultMutableTreeNode node)
+                            || !(node.getUserObject() instanceof ChangedFile file)) return;
+                    Path batch = batches.get(batchList.getSelectedIndex());
+                    try {
+                        preview.showRequest(previewFile(project, batch, file.path()));
+                    } catch (IOException | RuntimeException failure) {
+                        preview.showRequest(new MessageDiffRequest("Cannot preview this file: " + failure.getMessage()));
+                    }
+                });
+                // Read the snapshot manifest so the file list and Git revision match the selected batch.
+                batchList.addListSelectionListener(event -> {
+                    if (event.getValueIsAdjusting()) return;
+                    fileTree.setModel(new DefaultTreeModel(new DefaultMutableTreeNode()));
+                    updateFileButtons.run();
+                    revision.setText("");
+                    revision.setToolTipText(null);
+                    setOKActionEnabled(false);
+                    int selected = batchList.getSelectedIndex();
+                    if (selected < 0) {
+                        preview.showRequest(new MessageDiffRequest("No batch selected."));
+                        return;
+                    }
+                    Path batch = batches.get(selected);
+                    preview.showRequest(new MessageDiffRequest("Review pending."));
+                    try {
+                        if (!Files.isRegularFile(batch.resolve("review.json"))) return;
+                        Gson gson = new Gson();
+                        Baseline baseline = gson.fromJson(Files.readString(batch.resolve("baseline.json")), Baseline.class);
+                        Manifest manifest = gson.fromJson(Files.readString(batch.resolve("review.json")), Manifest.class);
+                        revision.setText(baseline.Repository() + "  |  " + manifest.EndBranch() + "  |  " + manifest.EndHead());
+                        revision.setToolTipText(revision.getText());
+                        setOKActionEnabled(!manifest.Files().isEmpty());
+                        if (manifest.Files().isEmpty()) {
+                            preview.showRequest(new MessageDiffRequest("No files changed."));
+                        } else {
+                            showFiles(fileTree, manifest.Files());
+                        }
+                    } catch (IOException | RuntimeException failure) {
+                        preview.showRequest(new MessageDiffRequest("Cannot read this batch: " + failure.getMessage()));
+                    }
+                });
+
+                // Keep the batch and file lists visible beside the before/after preview.
+                var left = new JBSplitter(true, 0.55f);
+                var batchActions = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
+                batchActions.add(pending);
+                batchActions.add(clearHistory);
+                var batchPanel = new JPanel(new BorderLayout());
+                batchPanel.add(batchActions, BorderLayout.NORTH);
+                batchPanel.add(new JBScrollPane(batchList), BorderLayout.CENTER);
+                left.setFirstComponent(batchPanel);
+                var fileActions = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
+                fileActions.add(previousFile);
+                fileActions.add(nextFile);
+                var filePanel = new JPanel(new BorderLayout());
+                filePanel.add(fileActions, BorderLayout.NORTH);
+                filePanel.add(new JBScrollPane(fileTree), BorderLayout.CENTER);
+                left.setSecondComponent(filePanel);
+                setOKActionEnabled(false);
+                preview.showRequest(new MessageDiffRequest("No batch selected."));
+                var split = new JBSplitter(false, 0.32f);
+                split.setFirstComponent(left);
+                split.setSecondComponent(preview.getComponent());
+                var panel = new JPanel(new BorderLayout(0, 6));
+                panel.add(revision, BorderLayout.NORTH);
+                panel.add(split, BorderLayout.CENTER);
+                panel.setPreferredSize(new Dimension(1120, 630));
+                return panel;
+            }
+
+            @Override
+            public JComponent getPreferredFocusedComponent() {
+                return batchList;
+            }
+        };
+        return dialog.showAndGet() && batchList.getSelectedIndex() >= 0
+                ? batches.get(batchList.getSelectedIndex()) : null;
+    }
+
+    private static boolean completed(Path batch) {
+        return Files.isRegularFile(batch.resolve("review.json"), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private static List<Path> listBatches(Path root, boolean includePending) throws IOException {
+        // Read completed reviews first and include eligible pending baselines only on request.
+        try (Stream<Path> entries = Files.list(root)) {
+            return entries.filter(batch -> Files.isDirectory(batch, LinkOption.NOFOLLOW_LINKS))
+                    .filter(batch -> completed(batch) || (includePending
+                            && Files.isRegularFile(batch.resolve("baseline.json"))
+                            && !Files.exists(batch.resolve("no-changes.json"))
+                            && !Files.exists(batch.resolve("branch-conflict.json"))))
+                    .sorted(Comparator.comparingLong((Path batch) -> Math.max(
+                            batch.resolve("review.json").toFile().lastModified(),
+                            batch.resolve("baseline.json").toFile().lastModified())).reversed())
+                    .toList();
+        }
+    }
+
+    private static int archiveHistory(Project project, Path root) throws IOException {
+        // Ask for the retention window before moving any completed reviews out of the chooser.
+        var hours = new JSpinner(new SpinnerNumberModel(24, 1, Integer.MAX_VALUE, 1));
+        var settings = new DialogWrapper(project) {
+            {
+                setTitle("Clear Review History");
+                setOKButtonText("Move to Archive");
+                init();
+            }
+
+            @Override protected JComponent createCenterPanel() {
+                var panel = new JPanel(new FlowLayout(FlowLayout.LEADING));
+                panel.add(new JBLabel("Move completed reviews older than"));
+                panel.add(hours);
+                panel.add(new JBLabel("h to review-history"));
+                return panel;
+            }
+
+            @Override protected void doOKAction() {
+                try {
+                    hours.commitEdit();
+                    super.doOKAction();
+                } catch (java.text.ParseException failure) {
+                    setErrorText("Enter a positive whole number of hours.");
+                }
+            }
+        };
+        if (!settings.showAndGet()) return -1;
+        long cutoff = System.currentTimeMillis() - ((Number) hours.getValue()).longValue() * 3_600_000L;
+        return moveCompletedBefore(root, cutoff);
+    }
+
+    private static int moveCompletedBefore(Path root, long cutoff) throws IOException {
+        // Preserve the batch directory and its relative contents so it can be restored as a unit.
+        Path archive = null;
+        int moved = 0;
+        for (Path batch : listBatches(root, false)) {
+            Path manifest = batch.resolve("review.json");
+            if (!completed(batch) || Files.getLastModifiedTime(manifest).toMillis() >= cutoff) continue;
+            if (archive == null) {
+                Path destination = Files.createDirectories(root.resolveSibling("review-history"));
+                archive = Files.createTempDirectory(destination, "cleared-");
+            }
+            try {
+                Files.move(batch, archive.resolve(batch.getFileName()));
+                moved++;
+            } catch (IOException failure) {
+                throw new IOException("Moved " + moved + " batches to " + archive
+                        + ". Could not move " + batch.getFileName() + ": " + failure.getMessage(), failure);
+            }
+        }
+        return moved;
+    }
+
+    /** Keeps the snapshot-relative path while showing only the filename in the tree. */
+    private record ChangedFile(String path) {
+        @Override public String toString() {
+            return Path.of(path).getFileName().toString();
+        }
+    }
+
+    private static void showFiles(Tree tree, List<String> files) {
+        // Build folder nodes in manifest order and keep file paths for loading the snapshots.
+        var root = new DefaultMutableTreeNode();
+        Map<Path, DefaultMutableTreeNode> folders = new HashMap<>();
+        for (String file : files) {
+            var parent = root;
+            Path path = Path.of(file);
+            for (int i = 0; i < path.getNameCount() - 1; i++) {
+                Path folder = path.subpath(0, i + 1);
+                var node = folders.get(folder);
+                if (node == null) {
+                    node = new DefaultMutableTreeNode(path.getName(i).toString());
+                    folders.put(folder, node);
+                    parent.add(node);
+                }
+                parent = node;
+            }
+            parent.add(new DefaultMutableTreeNode(new ChangedFile(file), false));
+        }
+        // Compress directory chains with no branching. File leaves retain the original relative paths.
+        for (int i = 0; i < root.getChildCount(); i++) {
+            compactDirectories((DefaultMutableTreeNode) root.getChildAt(i));
+        }
+        tree.setModel(new DefaultTreeModel(root));
+        selectFile(tree, new TreePath(root.getFirstLeaf().getPath()));
+    }
+
+    private static void compactDirectories(DefaultMutableTreeNode node) {
+        if (!node.getAllowsChildren()) return;
+        String first = node.toString();
+        String last = first;
+        int skipped = 0;
+        while (node.getChildCount() == 1 && node.getFirstChild().getAllowsChildren()) {
+            var child = (DefaultMutableTreeNode) node.getFirstChild();
+            last = child.toString();
+            skipped++;
+            node.remove(child);
+            while (child.getChildCount() > 0) node.add((DefaultMutableTreeNode) child.getFirstChild());
+        }
+        if (skipped > 0) node.setUserObject(first + (skipped == 1 ? " / " : " / ... / ") + last);
+        for (int i = 0; i < node.getChildCount(); i++) {
+            compactDirectories((DefaultMutableTreeNode) node.getChildAt(i));
+        }
+    }
+
+    private static TreePath adjacentFile(Tree tree, int direction) {
+        // Walk leaf nodes so a collapsed directory does not hide files from F7.
+        if (!(tree.getLastSelectedPathComponent() instanceof DefaultMutableTreeNode node)
+                || !(node.getUserObject() instanceof ChangedFile)) return null;
+        var next = direction > 0 ? node.getNextLeaf() : node.getPreviousLeaf();
+        return next == null ? null : new TreePath(next.getPath());
+    }
+
+    private static void selectFile(Tree tree, TreePath path) {
+        if (path == null) return;
+        tree.setSelectionPath(path);
+        tree.scrollPathToVisible(path);
+    }
+
+    private static SimpleDiffRequest previewFile(Project project, Path batch, String relative) throws IOException {
+        // Resolve only exported paths and leave missing sides empty for added/deleted files.
+        Path path = Path.of(relative).normalize();
+        if (path.isAbsolute() || path.startsWith("..")) throw new IOException("Invalid file path: " + relative);
+        var factory = DiffContentFactory.getInstance();
+        var type = FileTypeManager.getInstance().getFileTypeByFileName(path.getFileName().toString());
+        Path before = batch.resolve("before").resolve(path);
+        Path after = batch.resolve("after").resolve(path);
+        if (!isTextCandidate(before) || !isTextCandidate(after)) throw new IOException("File exceeds preview size limit.");
+        var request = new SimpleDiffRequest(relative,
+                Files.exists(before) ? factory.createFromBytes(project, Files.readAllBytes(before), type, relative) : factory.createEmpty(),
+                Files.exists(after) ? factory.createFromBytes(project, Files.readAllBytes(after), type, relative) : factory.createEmpty(),
+                "Before snapshot", "After snapshot");
+        request.putUserData(DiffUserDataKeys.FORCE_READ_ONLY, true);
+        return request;
     }
 
     private static Review load(Project project, Path batch) throws Exception {
@@ -212,6 +568,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
         /** Updates the button hover appearance and editor cursor. */
         private EditorMouseMotionListener motionListener;
 
+        /** Editor-scoped actions follow the active hunk across files. */
+        private final DumbAwareAction nextHunk = DumbAwareAction.create(event -> navigate(1));
+        /** Reverse navigation uses the same order as the inline review buttons. */
+        private final DumbAwareAction previousHunk = DumbAwareAction.create(event -> navigate(-1));
+
         Review(Project project, List<Hunk> hunks) {
             this.project = project;
             this.hunks = hunks;
@@ -220,6 +581,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
         void clear() {
             if (bar != null) bar.dispose();
             if (highlight != null) highlight.dispose();
+            // Remove the old editor bindings before moving or closing the review.
+            if (editor != null) {
+                nextHunk.unregisterCustomShortcutSet(editor.getContentComponent());
+                previousHunk.unregisterCustomShortcutSet(editor.getContentComponent());
+            }
             if (editor != null && !editor.isDisposed()) {
                 if (listener != null) editor.removeEditorMouseListener(listener);
                 if (motionListener != null) editor.removeEditorMouseMotionListener(motionListener);
@@ -235,9 +601,10 @@ public final class ReviewBatchAction extends DumbAwareAction {
         void show() {
             // Editor mouse events can arrive without platform model read access.
             if (!com.intellij.openapi.application.ApplicationManager.getApplication().isReadAccessAllowed()) {
-                com.intellij.openapi.application.WriteIntentReadAction.run((Runnable) this::show);
+                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(this::show, project.getDisposed());
                 return;
             }
+            if (project.getUserData(ACTIVE_REVIEW) != this) return;
             clear();
             Hunk hunk = hunks.get(index);
             FileChange file = hunk.file;
@@ -256,6 +623,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
             editor = FileEditorManager.getInstance(project).openTextEditor(
                     new OpenFileDescriptor(project, target, start), true);
             if (editor == null) return;
+            // Bind navigation only on the editor showing the active review hunk.
+            nextHunk.registerCustomShortcutSet(new CustomShortcutSet(KeyEvent.VK_F7), editor.getContentComponent());
+            previousHunk.registerCustomShortcutSet(new CustomShortcutSet(
+                    KeyStroke.getKeyStroke(KeyEvent.VK_F7, java.awt.event.InputEvent.SHIFT_DOWN_MASK)),
+                    editor.getContentComponent());
             if (end > start) {
                 TextAttributes colors = new TextAttributes();
                 colors.setBackgroundColor(deletedFile
@@ -389,10 +761,10 @@ public final class ReviewBatchAction extends DumbAwareAction {
         private void revert(Hunk hunk, boolean live) {
             // Reversal reads VFS/project state before entering the write command.
             if (!com.intellij.openapi.application.ApplicationManager.getApplication().isReadAccessAllowed()) {
-                com.intellij.openapi.application.WriteIntentReadAction.run((Runnable) () -> revert(hunk, live));
+                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(() -> revert(hunk, live), project.getDisposed());
                 return;
             }
-            if ("Reverted".equals(hunk.status)) return;
+            if (project.getUserData(ACTIVE_REVIEW) != this || hunks.get(index) != hunk || "Reverted".equals(hunk.status)) return;
             if (!matchesBatchRevision(hunk.file)) {
                 Messages.showInfoMessage(project, "The branch or HEAD changed, or this batch has no verified revision. No code changed.",
                         "Codex Batch Review");

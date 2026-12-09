@@ -5,7 +5,8 @@ Only IDs, paths and lifecycle events are persisted, never prompt contents.
 """
 
 import argparse
-import hashlib
+from datetime import datetime
+import unicodedata
 import json
 import os
 import re
@@ -20,6 +21,30 @@ import uuid
 
 def now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def new_batch_id(session):
+    """Name a newly captured batch after its opening chat."""
+    index = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'session_index.jsonl'
+    label = session[:6]
+    try:
+        # The latest index entry reflects any title update before capture.
+        for line in reversed(index.read_text(encoding='utf-8-sig').splitlines()):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and entry.get('id') == session:
+                title = entry.get('thread_name')
+                if isinstance(title, str) and title.strip():
+                    label = ''.join(char if ord(char) <= 0xffff and unicodedata.category(char)[0] in 'LN'
+                                    else '_' for char in title.strip()[:9])
+                break
+    except (OSError, UnicodeError):
+        # Keep capturing even when Codex has not published a title yet.
+        pass
+    timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')[:15]
+    return f'{label}-{uuid.uuid4().hex[:8]}-{timestamp}'
 
 
 def connect(home):
@@ -244,8 +269,7 @@ def begin(db, home, settings, payload):
                 finish_batch(db, home, settings, row)
                 row = None
             if not row:
-                label = hashlib.sha256(repo.encode()).hexdigest()[:8]
-                batch = f'hook-{label}-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}'
+                batch = new_batch_id(session)
                 snapshot(home, settings, 'Start', repo, batch)
                 if previous:
                     db.execute('DELETE FROM batches WHERE repo=?', (repo,))

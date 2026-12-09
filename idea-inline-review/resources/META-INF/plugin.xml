@@ -1,8 +1,9 @@
 <idea-plugin>
   <id>codex.batch.inline.review</id>
   <name>Codex Batch Inline Review</name>
-  <version>0.4.4</version>
+  <version>0.4.9</version>
   <vendor>Local tools</vendor>
+  <description><![CDATA[Preview and review local AI coding changes in IntelliJ IDEA.<p>Windows and companion snapshot scripts required.]]></description>
   <idea-version since-build="253" until-build="253.*"/>
   <depends>com.intellij.modules.platform</depends>
   <extensions defaultExtensionNs="com.intellij"><postStartupActivity implementation="codex.batchreview.BatchRequestListener"/></extensions>
@@ -14,6 +15,7 @@
     </action>
     <action id="Codex.Batch.InlineReview" class="codex.batchreview.ReviewBatchAction"
             text="Open Codex Batch Inline Review" description="Review saved Codex changes in the editor">
+      <keyboard-shortcut keymap="$default" first-keystroke="alt shift B"/>
       <add-to-group group-id="ToolsMenu" anchor="last"/>
     </action>
   </actions>

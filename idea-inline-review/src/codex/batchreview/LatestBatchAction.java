@@ -23,7 +23,9 @@ public final class LatestBatchAction extends DumbAwareAction {
         var project = event.getProject();
         if (project == null) return;
         try {
-            Path root = Path.of(System.getenv("LOCALAPPDATA"), "CodexSwitch2IDEA", "review-batches");
+            Path runtime = ReviewBatchAction.runtimeDirectory(System.getenv("LOCALAPPDATA"));
+            if (runtime == null) return;
+            Path root = runtime.resolve("review-batches");
             if (Files.isDirectory(root)) {
                 List<Path> batches;
                 try (Stream<Path> entries = Files.list(root)) {
