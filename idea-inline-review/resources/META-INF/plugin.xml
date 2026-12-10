@@ -1,15 +1,20 @@
 <idea-plugin>
   <id>codex.batch.inline.review</id>
   <name>Codex Diff Review</name>
-  <version>0.4.14</version>
+  <version>0.4.15</version>
   <vendor>Local tools</vendor>
   <description><![CDATA[Preview and review local AI coding changes in IntelliJ IDEA.<p>Windows and companion snapshot scripts required.]]></description>
-  <idea-version since-build="253" until-build="253.*"/>
+  <idea-version since-build="253" until-build="263.*"/>
   <depends>com.intellij.modules.platform</depends>
-  <extensions defaultExtensionNs="com.intellij"><postStartupActivity implementation="codex.batchreview.BatchRequestListener"/></extensions>
+  <extensions defaultExtensionNs="com.intellij">
+    <postStartupActivity implementation="codex.batchreview.BatchRequestListener"/>
+    <applicationService serviceImplementation="codex.batchreview.CodexListenerLifecycleService"/>
+    <applicationInitializedListener implementation="codex.batchreview.CodexListenerLifecycleService$Startup"/>
+  </extensions>
   <actions>
     <action id="Codex.Batch.LatestInlineReview" class="codex.batchreview.LatestBatchAction"
             text="Review Latest Codex Batch" description="Start inline review of the latest batch for this project">
+      <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt R"/>
       <keyboard-shortcut keymap="$default" first-keystroke="alt shift R"/>
       <add-to-group group-id="ToolsMenu" anchor="last"/>
     </action>

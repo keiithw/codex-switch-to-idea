@@ -6,17 +6,17 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 把 [Agent 接入指南](AGENT-INTEGRATION.md) 交给 Codex 或其他 AI。指南包含可复制的安装提示、临时 Git 仓库验收步骤、Start / Finish / Open 命令和文件结构。
 
-在 IDEA 按 **Alt+Shift+B** 打开批次预览。左侧选择批次和文件，右侧显示差异。**Alt+Shift+R** 打开当前项目的最新行内审查。
+在 IDEA 按 **Alt+Shift+B** 打开批次预览。左侧选择批次和文件，右侧显示差异。**Ctrl+Alt+R** 打开当前项目的最新行内审查。
 
 ## 安装
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
 2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
-3. IDEA 2025.3 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.14.zip`，重启 IDEA。
+3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.15.zip`，重启 IDEA。
 4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 5. 安装器会自动执行安装检查。完成信任和重启 IDEA 后重新运行检查，并按 [安装后检查流程](INSTALL-CHECK.md) 完成功能验收。报告中的 PENDING 需要继续处理。
 
-需要 Windows PowerShell 5.1、Python 3.10+、PowerShell 7、Git 和 IntelliJ IDEA。请确保 `python.exe`、`pwsh.exe` 和 `git.exe` 在 PATH 中可执行。插件当前兼容 IDEA 2025.3（253），其他版本尚未验证。
+需要 Windows PowerShell 5.1、Python 3.10+、PowerShell 7、Git 和 IntelliJ IDEA。请确保 `python.exe`、`pwsh.exe` 和 `git.exe` 在 PATH 中可执行。插件声明支持 IntelliJ 平台构建 253 至 263.*。已在 IDEA 2025.3.3 和 2026.1 编译验证，并在 IDEA 2025.3.3 实测插件自动拉起监听器。
 
 安装命令：
 
@@ -32,7 +32,7 @@ Hooks 默认写入 `%USERPROFILE%\.codex\hooks.json`；设置了 `CODEX_HOME` �
 
 旧版迁移：本版本通过 Hooks 记录批次，安装器不再写入 AGENTS.md。此前安装过规则的用户，请备份全局 AGENTS.md，并删除其中的 `项目代码改动批次自动记录` 一节，或删除 `codex-switch-to-idea:batch-recording:start/end` 标记之间的旧规则段，避免代理再次手动启动同一仓库的批次。
 
-信任后先做一次小改动，等所有参与写入的聊天结束，在 IDEA 按 Alt+Shift+R 查看新批次。如果 Hooks 列表没有刷新，可重启 Codex 后检查配置来源、命令和信任状态。
+信任后先做一次小改动，等所有参与写入的聊天结束，在 IDEA 按 Ctrl+Alt+R 查看新批次。如果 Hooks 列表没有刷新，可重启 Codex 后检查配置来源、命令和信任状态。
 
 ## 可选的 Ding 完成通知
 
@@ -52,14 +52,14 @@ Hooks 默认写入 `%USERPROFILE%\.codex\hooks.json`；设置了 `CODEX_HOME` �
 |---|---|---|
 | Alt+Shift+O | Codex / ChatGPT 桌面端 | 打开预览文件，尽可能跳到鼠标悬停的源码行 |
 | Alt+Shift+D | Codex / IDEA | 打开最近完成的本机批次，显示 before / after 对比窗口 |
-| Alt+Shift+R | IDEA | 直接开始审查属于当前项目的最新批次 |
+| Ctrl+Alt+R / Alt+Shift+R | IDEA | 直接开始审查属于当前项目的最新批次 |
 | Ctrl+Alt+Shift+F11 | IDEA | 在 Codex 桌面端打开当前文件，带上选中行范围或光标行 |
 | Ctrl+Alt+Shift+P | IDEA | 以当前项目目录为工作目录打开 Codex 桌面端 |
 | F7 / Shift+F7 | IDEA 差异窗口 | 下一处 / 上一处差异 |
 
 O 和 D 由后台脚本监听，安装后登录 Windows 自动启动。运行中退出时暂不自动拉起。先启动 IDEA，再使用跳转功能。
 
-R 由 IDEA 插件提供。0.4.4 会在启动时绑定当前键位表，如果 Alt+Shift+R 已分配给其他 IDEA 动作，会将该组合改绑到本工具。
+R 由 IDEA 插件提供。优先使用 Ctrl+Alt+R，Alt+Shift+R 也可用作备用键，可能与 IDEA 的 Rerun Tests 共用。IDEA 启动时会启动已安装的 O/D 监听器，或复用正在运行的监听器。IDEA 退出时只停止自己启动的监听器。Windows 登录自启仍可使用。
 
 ## 行内审查
 
@@ -87,7 +87,7 @@ R 由 IDEA 插件提供。0.4.4 会在启动时绑定当前键位表，如果 Al
 python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --status
 ```
 
-批次关闭后，回到对应 IDEA 项目按 Alt+Shift+R 开始审查。相同仓库里的人工编辑也可能进入该时间段的快照。空改动批次不替换最新可审查结果。启用 Hooks 后不要再为同一仓库手动 Start / Finish。
+批次关闭后，回到对应 IDEA 项目按 Ctrl+Alt+R 开始审查。相同仓库里的人工编辑也可能进入该时间段的快照。空改动批次不替换最新可审查结果。启用 Hooks 后不要再为同一仓库手动 Start / Finish。
 
 批次存在脚本旁的 `review-batches`。其中包含源码快照，应留在本机。共享批次由 Hooks 的参与列表决定，与 Codex Last turn 的范围可能不同。Git 子模块和特殊编码未完整验证，暂存区内容不会作为独立审批对象。
 
@@ -103,7 +103,7 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --statu
 
 更新 Hooks 后到 Codex Settings → Hooks 检查信任状态。卸载 Hooks 时仅移除本工具命令（或标记 `codex-switch-to-idea:shared-batch`、`codex-switch-to-idea:completion-ding`）对应的处理器，保留其他 Hooks。应先等活动快照收尾，再删除运行目录。
 
-右键通知区域图标 → Exit Codex to IDEA 可退出后台监听。取消自启时，用 Win+R 打开 `shell:startup`，删除 Start Codex to IDEA.lnk。IDEA 插件可在 Settings → Plugins 卸载，手工改绑的 Alt+Shift+R 可在 Keymap 恢复。
+右键通知区域图标 → Exit Codex to IDEA 可退出后台监听。取消自启时，用 Win+R 打开 `shell:startup`，删除 Start Codex to IDEA.lnk。IDEA 插件可在 Settings → Plugins 卸载，自定义的 R 键位可在 Keymap 恢复。
 
 ## 故障处理
 

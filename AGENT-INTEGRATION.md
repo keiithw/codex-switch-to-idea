@@ -11,7 +11,7 @@
 1. 在临时目录新建独立 Git 仓库，提交一份只有一行 `before` 的 `README.md`。在 IDEA 打开该仓库，在 Codex 中以它作为工作目录开启新一轮。
 2. 让 Codex 把 `before` 改为 `after`。用下方命令核对 `active` 中的仓库、批次和参与者。检查批次内的 `baseline.json`。如果要验证共享行为，可让两个回合在同一个临时仓库分别修改不同文件。
 3. 让该回合正常结束，然后从另一个终端查看结果。最后一位参与者退出后应出现 `review.json`。核对 `Files` 包含 `README.md`，`before/README.md` 和 `after/README.md` 分别包含预期文本。只有基线时，用 `--status` 检查活动参与者，再看 `hook-worker.log`。
-4. 在 IDEA 按 **Alt+Shift+B**，选择测试批次，核对默认文件、差异及分支。以测试仓库为 IDEA 当前项目时，可按 **Alt+Shift+R** 进入行内审查。
+4. 在 IDEA 按 **Alt+Shift+B**，选择测试批次，核对默认文件、差异及分支。以测试仓库为 IDEA 当前项目时，可按 **Ctrl+Alt+R** 进入行内审查。
 
 ```powershell
 python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --status
