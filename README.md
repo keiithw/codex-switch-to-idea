@@ -6,11 +6,11 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 ## 实时跟随与钩子升级
 
-0.4.17 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。命令结束后，IDEA 自动高亮本次变更。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
+0.4.18 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。终端写入返回时，钩子保存当时的文件内容，后台生成预览，IDEA 随后高亮本次变更。已识别的只读命令直接跳过快照处理，包括简单的 PowerShell 读取接 Select-Object -First 或 -Last。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
 
 1. 下载并解压最新 GitHub 仓库 ZIP，在该目录执行 `.\Install.ps1`，更新配套脚本并注册 `PostToolUse`。
 2. 在 Codex Settings → Hooks（CLI 为 `/hooks`）审阅并信任新的 `PostToolUse`。确认匹配规则包含 `Bash`、`exec_command` 和 `apply_patch`。如未看到新条目，重启 Codex。
-3. 在 IDEA 安装 0.4.17 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、共享快照生成后，审查操作恢复。
+3. 在 IDEA 安装 0.4.18 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、共享快照生成后，审查操作恢复。
 
 终端预览在命令返回后比较文件内容。忽略规则排除的未跟踪文件和命令返回后才发生的后台写入不在实时预览范围内。
 
@@ -24,7 +24,7 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
 2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
-3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.17.zip`，重启 IDEA。
+3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.18.zip`，重启 IDEA。
 4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 5. 安装器会自动执行安装检查。完成信任和重启 IDEA 后重新运行检查，并按 [安装后检查流程](INSTALL-CHECK.md) 完成功能验收。报告中的 PENDING 需要继续处理。
 

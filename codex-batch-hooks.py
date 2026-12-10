@@ -94,8 +94,17 @@ def discover(cwd):
 
 def skip_batch_command(command, cwd=None):
     """Recognize simple reads and explicit branch switches; unknown scripts may write code."""
-    if not command or re.search(r'[\r\n;&|><`$(){}]', command):
+    if not command or re.search(r'[\r\n;&><`$(){}]', command):
         return False
+    if '|' in command:
+        # Only recognize literal PowerShell reads piped into a numeric output limit.
+        # Other pipelines can execute expressions or write files.
+        return bool(re.fullmatch(
+            r'[ \t]*(?:Get-Content|Get-ChildItem|Get-Item)[ \t]+'
+            r'(?:(?:-LiteralPath|-Path)[ \t]+)?'
+            r"""(?:[\w./:\\-]+|"[\w ./:\\-]+"|'[\w ./:\\-]+')"""
+            r'[ \t]*\|[ \t]*Select-Object[ \t]+-(?:First|Last)[ \t]+[0-9]+[ \t]*',
+            command, re.IGNORECASE))
     try:
         words = shlex.split(command, posix=False)
     except ValueError:
@@ -388,6 +397,7 @@ def tool_preview(home, db, payload, before):
     cwd = Path(args.get('workdir') or payload['cwd'])
     # Use the same shell filter as baseline capture to avoid scanning repositories for read-only commands.
     shell_roots = set(write_repositories(payload)) if shell and before else set()
+    queued = False
     # Reuse the active membership to keep previews within the baseline's repository.
     for row in db.execute("""SELECT b.repo,b.batch FROM batches b JOIN members m ON b.repo=m.repo
                             WHERE b.phase='recording' AND m.session=? AND m.turn=? AND m.exited IS NULL""",
@@ -418,27 +428,58 @@ def tool_preview(home, db, payload, before):
             before_state = json.loads(pending.read_text(encoding='utf-8'))
         except FileNotFoundError:
             continue
-        pending.unlink(missing_ok=True)
         files = before_state['files']
         candidates = sorted(set(files) | shell_preview_paths(repo)) if shell else files
-        changes = []
+        captured = {}
         for relative in candidates:
             target = (repo / relative).resolve()
             if not target.is_relative_to(repo) or '.git' in target.relative_to(repo).parts:
                 continue
-            current = preview_text(target)
-            previous = files.get(relative)
-            if previous is None:
-                # Newly dirty tracked files were clean before this command.
-                previous = committed_preview_text(repo, before_state['revision'], relative)
-            if previous != current and previous[0] and current[0]:
-                changes.append({'path': relative, 'before': previous[1], 'after': current[1],
-                                'hadBefore': previous[2], 'hasAfter': current[2]})
-        if changes:
-            queue = home / 'live-review'
+            captured[relative] = preview_text(target)
+        if captured:
+            # Freeze the working tree before returning control to the next tool call.
+            queue = home / 'hook-preview-queue'
             queue.mkdir(exist_ok=True)
-            atomic_preview_json(queue / (row['batch'] + '.json'),
-                                {'batch': row['batch'], 'repository': str(repo), 'files': changes})
+            job = {'batch': row['batch'], 'repository': str(repo), 'before': before_state, 'after': captured}
+            atomic_preview_json(queue / f'{time.time_ns():020d}-{uuid.uuid4().hex}.json', job)
+            queued = True
+        pending.unlink(missing_ok=True)
+    return queued
+
+
+def drain_previews(home):
+    """Serialize background publishers without taking the snapshot database lock."""
+    with sqlite3.connect(home / 'hook-preview-worker.sqlite', timeout=300) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        queue = home / 'hook-preview-queue'
+        for path in sorted(queue.glob('*.json')):
+            job = json.loads(path.read_text(encoding='utf-8'))
+            repo = Path(job['repository'])
+            state = job['before']
+            changes = []
+            # Compare the captured text only. Clean files use the immutable pre-tool Git revision.
+            for relative, current in job['after'].items():
+                previous = state['files'].get(relative)
+                if previous is None:
+                    previous = committed_preview_text(repo, state['revision'], relative)
+                if previous != current and previous[0] and current[0]:
+                    changes.append({'path': relative, 'before': previous[1], 'after': current[1],
+                                    'hadBefore': previous[2], 'hasAfter': current[2]})
+            if changes:
+                notices = home / 'live-review'
+                notices.mkdir(exist_ok=True)
+                atomic_preview_json(notices / (job['batch'] + '.json'),
+                                    {'batch': job['batch'], 'repository': str(repo), 'files': changes})
+            path.unlink()
+
+
+def launch_worker(home, action):
+    """Detach workers so Codex can continue after the durable request is written."""
+    with (home / 'hook-worker.log').open('ab') as log:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--home', str(home), action],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS) if os.name == 'nt' else 0,
+                         start_new_session=os.name != 'nt')
 
 
 def preview_text(path):
@@ -508,14 +549,18 @@ def main():
     parser.add_argument('--home', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('--status', action='store_true')
     parser.add_argument('--drain', action='store_true')
+    parser.add_argument('--drain-previews', action='store_true')
     args = parser.parse_args()
     home = args.home.resolve()
     if args.status:
         with connect(home) as db:
             print(json.dumps(status(db), ensure_ascii=True, indent=2))
         return
-    settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
+    if args.drain_previews:
+        drain_previews(home)
+        return
     if args.drain:
+        settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
         with connect(home) as db:
             drain(home, settings, db)
         return
@@ -530,6 +575,16 @@ def main():
             'PreToolUse captures/joins the baseline before file edits or potentially mutating shell commands. '
             'Do not manually Start/Finish the same repository when its shared hook batch is active.'}}))
         return
+    # Bypass settings, SQLite and repository discovery on both sides of a recognized read.
+    if payload['hook_event_name'] in ('PreToolUse', 'PostToolUse') and payload.get('tool_name') in ('Bash', 'exec_command'):
+        arguments = payload.get('tool_input') or {}
+        if isinstance(arguments, str):
+            arguments = {'command': arguments}
+        command = arguments.get('command', arguments.get('cmd', ''))
+        if skip_batch_command(command, arguments.get('workdir') or payload['cwd']):
+            print('{}')
+            return
+    settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
     # Terminal hooks have a three-second limit. Persist the request and let an independent worker finish it.
     if payload['hook_event_name'] in ('Interrupt', 'SessionEnd'):
         queue = home / 'hook-end-queue'
@@ -538,16 +593,13 @@ def main():
         temporary = queue / (uuid.uuid4().hex + '.tmp')
         temporary.write_text(json.dumps(minimal), encoding='utf-8')
         temporary.replace(temporary.with_suffix('.json'))
-        with (home / 'hook-worker.log').open('ab') as log:
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--home', str(home), '--drain'],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                             creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS) if os.name == 'nt' else 0,
-                             start_new_session=os.name != 'nt')
+        launch_worker(home, '--drain')
         print('{}')
         return
     with connect(home) as db:
         if payload['hook_event_name'] == 'PostToolUse':
-            tool_preview(home, db, payload, before=False)
+            if tool_preview(home, db, payload, before=False):
+                launch_worker(home, '--drain-previews')
             print('{}')
             return
         drain(home, settings, db)
