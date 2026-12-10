@@ -37,7 +37,7 @@ def configure(codex_home, runtime, powershell, enable_ding=False, dws=None):
     hooks = config.setdefault('hooks', {})
     marker = 'codex-switch-to-idea:shared-batch'
     command = hook_command(runtime / 'codex-batch-hooks.py')
-    events = ('UserPromptSubmit', 'PreToolUse', 'Stop', 'Interrupt', 'SessionEnd')
+    events = ('UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'Interrupt', 'SessionEnd')
     for event in events:
         # Preserve unrelated handlers, including handlers sharing a matcher group with an older install.
         groups = []
@@ -51,6 +51,8 @@ def configure(codex_home, runtime, powershell, enable_ding=False, dws=None):
                  'timeout': 3 if event in ('Interrupt', 'SessionEnd') else 600,
                  'statusMessage': marker}]}
         if event == 'PreToolUse':
+            group['matcher'] = '^(Bash|exec_command|apply_patch|Edit|Write)$'
+        if event == 'PostToolUse':
             group['matcher'] = '^(Bash|exec_command|apply_patch|Edit|Write)$'
         hooks[event] = groups + [group]
     if enable_ding:

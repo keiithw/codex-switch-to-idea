@@ -483,6 +483,71 @@ public final class ReviewBatchAction extends DumbAwareAction {
         next.show();
     }
 
+    /** Text captured immediately before and after one supported patch operation. */
+    record PreviewFile(String path, String before, String after, boolean hadBefore, boolean hasAfter) {}
+
+    /** Displays the changed range as a read-only review while the shared batch is recording. */
+    static void openPreview(Project project, Path batch, Path repository, List<PreviewFile> files) throws Exception {
+        List<Hunk> hunks = new ArrayList<>();
+        for (PreviewFile change : files) {
+            Path target = repository.resolve(change.path()).normalize();
+            if (!target.startsWith(repository) || target.equals(repository)) continue;
+            String before = change.before();
+            String after = change.after();
+            boolean bothSides = change.hadBefore() && change.hasAfter();
+            FileChange file = new FileChange(repository, target, before, after, bothSides, change.hasAfter(), null, null);
+            // Use the same line comparison as the completed review for normal text edits.
+            if (!bothSides) {
+                hunks.add(new Hunk(file, 0, after.length(), before));
+                continue;
+            }
+            for (var fragment : ComparisonManager.getInstance().compareLines(before, after,
+                    ComparisonPolicy.DEFAULT, new EmptyProgressIndicator())) {
+                hunks.add(new Hunk(file, fragment.getStartOffset2(), fragment.getEndOffset2(),
+                        before.substring(fragment.getStartOffset1(), fragment.getEndOffset1())));
+            }
+        }
+        if (hunks.isEmpty()) return;
+        Review previous = project.getUserData(ACTIVE_REVIEW);
+        if (previous != null) previous.clear();
+        Review next = new Review(project, hunks, batch);
+        project.putUserData(ACTIVE_REVIEW, next);
+        next.show();
+    }
+
+    /** Switches only the currently displayed preview to its own completed review. */
+    static void finishPreview(Project project) throws Exception {
+        Review current = project.getUserData(ACTIVE_REVIEW);
+        if (current == null || current.recordingBatch == null) return;
+        Path batch = current.recordingBatch;
+        if (Files.isRegularFile(batch.resolve("branch-conflict.json"))
+                || Files.isRegularFile(batch.resolve("no-changes.json"))) {
+            current.clear();
+            project.putUserData(ACTIVE_REVIEW, null);
+        } else if (Files.isRegularFile(batch.resolve("review.json"))) {
+            Review completed = load(project, batch);
+            if (completed.hunks.isEmpty()) {
+                current.clear();
+                project.putUserData(ACTIVE_REVIEW, null);
+                return;
+            }
+            // Keep the reader on the same file and nearest changed offset when possible.
+            Hunk shown = current.hunks.get(current.index);
+            int distance = Integer.MAX_VALUE;
+            for (int i = 0; i < completed.hunks.size(); i++) {
+                Hunk candidate = completed.hunks.get(i);
+                int delta = Math.abs(candidate.start - shown.start);
+                if (candidate.file.path.equals(shown.file.path) && delta < distance) {
+                    distance = delta;
+                    completed.index = i;
+                }
+            }
+            current.clear();
+            project.putUserData(ACTIVE_REVIEW, completed);
+            completed.show();
+        }
+    }
+
     private static boolean isTextCandidate(Path path) throws IOException {
         return !Files.exists(path) || Files.isRegularFile(path) && Files.size(path) <= 512 * 1024;
     }
@@ -561,6 +626,8 @@ public final class ReviewBatchAction extends DumbAwareAction {
     private static final class Review {
         private final Project project;
         private final List<Hunk> hunks;
+        /** Active shared batch for a read-only preview. Completed reviews have no recording batch. */
+        private final Path recordingBatch;
         private int index;
         private Editor editor;
         /** Subscription used while a requested editor tab is opening. */
@@ -579,8 +646,13 @@ public final class ReviewBatchAction extends DumbAwareAction {
         private final DumbAwareAction previousHunk = DumbAwareAction.create(event -> navigate(-1));
 
         Review(Project project, List<Hunk> hunks) {
+            this(project, hunks, null);
+        }
+
+        Review(Project project, List<Hunk> hunks, Path recordingBatch) {
             this.project = project;
             this.hunks = hunks;
+            this.recordingBatch = recordingBatch;
         }
 
         void clear() {
@@ -623,7 +695,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
             Document document = actual == null ? null : FileDocumentManager.getInstance().getDocument(actual);
             // Open the live file only if it belongs to this project and still matches the batch.
             boolean live = file.bothSides && document != null
-                    && matchesBatchRevision(file)
+                    && (recordingBatch != null || matchesBatchRevision(file))
                     && ProjectFileIndex.getInstance(project).isInContent(actual)
                     && document.getText().equals(file.expected);
             VirtualFile target = live ? actual : snapshot(file, actual);
@@ -683,7 +755,9 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     + "   Completed " + completed + "/" + hunks.size()
                     + (live ? "" : "   Read-only snapshot");
             String removed = deletedFile ? "" : hunk.removed;
-            var renderer = new ReviewBar(label, removed, hunk.status);
+            boolean decisionsEnabled = recordingBatch == null;
+            if (!decisionsEnabled) label = (index + 1) + "/" + hunks.size() + "   Codex editing";
+            var renderer = new ReviewBar(label, removed, hunk.status, decisionsEnabled);
             // Anchor below the final changed line, including wrapped or multi-line hunks.
             int lastLine = editor.getDocument().getLineNumber(Math.max(start, end - 1));
             bar = editor.getInlayModel().addBlockElement(editor.getDocument().getLineEndOffset(lastLine),
@@ -697,7 +771,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     MouseEvent mouse = event.getMouseEvent();
                     if (mouse.getButton() != MouseEvent.BUTTON1) return;
                     int button = hitButton(renderer, mouse.getPoint());
-                    if (button < 0) return;
+                    if (button < 0 || (!decisionsEnabled && (button == 1 || button == 2))) return;
                     mouse.consume();
                     switch (button) {
                         case 0 -> navigate(-1);
@@ -872,7 +946,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
         /** Index of the button under the pointer, or -1 outside the buttons. */
         private int hovered = -1;
 
-        ReviewBar(String label, String removed, String status) {
+        /** Controls painting and hit testing of review decisions during recording. */
+        private final boolean decisionsEnabled;
+
+        ReviewBar(String label, String removed, String status, boolean decisionsEnabled) {
+            this.decisionsEnabled = decisionsEnabled;
             this.label = label;
             this.oldLines = removed.lines().limit(6).toList();
             this.status = status;
@@ -892,6 +970,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
             if (x < BUTTON_INSET || y < BUTTON_INSET || y >= 31) return -1;
             int offset = x - BUTTON_INSET;
             int button = offset / BUTTON_STEP;
+            if (!decisionsEnabled && (button == 1 || button == 2)) return -1;
             return button < 4 && offset % BUTTON_STEP < BUTTON_WIDTH ? button : -1;
         }
 
@@ -922,6 +1001,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 JBColor navigation = new JBColor(new Color(36, 83, 142), new Color(53, 99, 161));
                 Color[] fills = {navigation, new JBColor(new Color(28, 111, 59), new Color(39, 122, 68)),
                         new JBColor(new Color(155, 39, 49), new Color(163, 60, 66)), navigation};
+                // Mark unavailable decisions visually as well as ignoring their hit targets.
+                if (!decisionsEnabled) {
+                    fills[1] = JBColor.GRAY;
+                    fills[2] = JBColor.GRAY;
+                }
                 // Paint individual controls with a border, then show status outside the buttons.
                 for (int i = 0; i < captions.length; i++) {
                     int x = rect.x + BUTTON_INSET + i * BUTTON_STEP;

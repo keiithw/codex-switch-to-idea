@@ -5,6 +5,7 @@ Only IDs, paths and lifecycle events are persisted, never prompt contents.
 """
 
 import argparse
+import hashlib
 from datetime import datetime
 import unicodedata
 import json
@@ -332,15 +333,148 @@ def end(db, home, settings, payload):
     return failures
 
 
+def preview_git(repo, *args):
+    """Read Git's machine-readable output without refreshing or locking the index."""
+    return subprocess.run(['git', '--no-optional-locks', '-C', str(repo), *args],
+                          capture_output=True, timeout=15, check=False,
+                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+
+
+def shell_preview_paths(repo):
+    """Find tracked and unignored untracked paths that differ from the checkout baseline."""
+    paths = set()
+    for args in (('ls-files', '-z', '-m', '-d', '-o', '--exclude-standard'),
+                 ('diff', '--cached', '--name-only', '-z', '--no-renames', '--')):
+        result = preview_git(repo, *args)
+        result.check_returncode()
+        paths.update(os.fsdecode(name) for name in result.stdout.split(b'\0') if name)
+    return paths
+
+
+def committed_preview_text(repo, revision, relative):
+    """Read the pre-tool committed text for a path that was clean before the command."""
+    if not revision:
+        return [True, '', False]
+    ref = revision + ':' + relative
+    size = preview_git(repo, 'cat-file', '-s', ref)
+    if size.returncode:
+        return [True, '', False]
+    if int(size.stdout) > 512 * 1024:
+        return [False, '', False]
+    blob = preview_git(repo, 'cat-file', 'blob', ref)
+    try:
+        text = blob.stdout.decode('utf-8')
+    except UnicodeError:
+        return [False, '', False]
+    return [not blob.returncode and chr(0) not in text, text.replace('\r\n', '\n').replace('\r', '\n'), True]
+
+
+def tool_preview(home, db, payload, before):
+    """Pair per-tool text reads and notify IDEA of actual changes in the active batch."""
+    tool = payload.get('tool_name')
+    shell = tool in ('Bash', 'exec_command')
+    if not shell and tool not in ('apply_patch', 'Edit', 'Write'):
+        return
+    args = payload.get('tool_input') or {}
+    args = {'command': args} if isinstance(args, str) else args
+    patch = next((args[key] for key in ('command', 'input', 'patch', 'cmd')
+                  if isinstance(args.get(key), str) and args[key]), '')
+    paths = re.findall(r'^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$', patch, re.MULTILINE)
+    tool_id = payload.get('tool_use_id')
+    if not isinstance(tool_id, str) or not tool_id or (not shell and not paths):
+        return
+    session, turn = payload['session_id'], payload['turn_id']
+    key = hashlib.sha256(json.dumps([session, turn, tool_id]).encode()).hexdigest()
+    cwd = Path(args.get('workdir') or payload['cwd'])
+    # Use the same shell filter as baseline capture to avoid scanning repositories for read-only commands.
+    shell_roots = set(write_repositories(payload)) if shell and before else set()
+    # Reuse the active membership to keep previews within the baseline's repository.
+    for row in db.execute("""SELECT b.repo,b.batch FROM batches b JOIN members m ON b.repo=m.repo
+                            WHERE b.phase='recording' AND m.session=? AND m.turn=? AND m.exited IS NULL""",
+                          (session, turn)).fetchall():
+        repo = Path(row['repo']).resolve()
+        folder = home / 'review-batches' / row['batch']
+        pending = folder / ('patch-' + key + '.json')
+        if before:
+            if shell and row['repo'] not in shell_roots:
+                continue
+            files = {}
+            revision = None
+            if shell:
+                head = preview_git(repo, 'rev-parse', '--verify', 'HEAD')
+                revision = head.stdout.decode('ascii').strip() if not head.returncode else None
+            for value in sorted(shell_preview_paths(repo)) if shell else paths:
+                target = ((repo if shell else cwd) / value.strip()).resolve()
+                if not target.is_relative_to(repo):
+                    continue
+                relative = target.relative_to(repo)
+                if '.git' not in relative.parts:
+                    files[relative.as_posix()] = preview_text(target)
+            if shell or files:
+                atomic_preview_json(pending, {'files': files, 'revision': revision})
+            continue
+        # Ignore unmatched post events and partial writes that did not change the saved text.
+        try:
+            before_state = json.loads(pending.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            continue
+        pending.unlink(missing_ok=True)
+        files = before_state['files']
+        candidates = sorted(set(files) | shell_preview_paths(repo)) if shell else files
+        changes = []
+        for relative in candidates:
+            target = (repo / relative).resolve()
+            if not target.is_relative_to(repo) or '.git' in target.relative_to(repo).parts:
+                continue
+            current = preview_text(target)
+            previous = files.get(relative)
+            if previous is None:
+                # Newly dirty tracked files were clean before this command.
+                previous = committed_preview_text(repo, before_state['revision'], relative)
+            if previous != current and previous[0] and current[0]:
+                changes.append({'path': relative, 'before': previous[1], 'after': current[1],
+                                'hadBefore': previous[2], 'hasAfter': current[2]})
+        if changes:
+            queue = home / 'live-review'
+            queue.mkdir(exist_ok=True)
+            atomic_preview_json(queue / (row['batch'] + '.json'),
+                                {'batch': row['batch'], 'repository': str(repo), 'files': changes})
+
+
+def preview_text(path):
+    """Return text and existence for small UTF-8 files, skipping unsupported paths."""
+    try:
+        if not path.exists():
+            return [True, '', False]
+        if path.is_file() and path.stat().st_size <= 512 * 1024:
+            with path.open(encoding='utf-8') as stream:
+                text = stream.read(512 * 1024 + 1)
+            if len(text) <= 512 * 1024 and chr(0) not in text:
+                return [True, text, True]
+    except (OSError, UnicodeError):
+        pass
+    return [False, '', False]
+
+
+def atomic_preview_json(path, value):
+    """Make complete notices visible to IDEA in a single rename."""
+    temporary = path.with_name(uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def validate(payload):
     event = payload.get('hook_event_name')
-    if event not in ('UserPromptSubmit', 'PreToolUse', 'Stop', 'Interrupt', 'SessionEnd'):
+    if event not in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'Interrupt', 'SessionEnd'):
         raise ValueError('Unsupported hook event')
     if not isinstance(payload.get('session_id'), str) or not payload['session_id']:
         raise ValueError('Missing session_id')
     if event != 'SessionEnd' and (not isinstance(payload.get('turn_id'), str) or not payload['turn_id']):
         raise ValueError('Missing turn_id')
-    if event in ('UserPromptSubmit', 'PreToolUse') and not isinstance(payload.get('cwd'), str):
+    if event in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse') and not isinstance(payload.get('cwd'), str):
         raise ValueError('Missing cwd')
     # Subagents inherit their parent session. Their lifecycle must not close the parent's batch.
     return not payload.get('agent_id')
@@ -412,12 +546,17 @@ def main():
         print('{}')
         return
     with connect(home) as db:
+        if payload['hook_event_name'] == 'PostToolUse':
+            tool_preview(home, db, payload, before=False)
+            print('{}')
+            return
         drain(home, settings, db)
         if payload['hook_event_name'] == 'PreToolUse':
             joined, failures = begin(db, home, settings, payload)
             if failures:
                 print(json.dumps({'systemMessage': 'Batch hook recording failed: ' + '; '.join(failures)}))
                 return
+            tool_preview(home, db, payload, before=True)
             if joined:
                 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                     'additionalContext': 'Automatic IDEA batch hooks already captured/joined these repository baselines: '

@@ -1,10 +1,10 @@
 <idea-plugin>
   <id>codex.batch.inline.review</id>
   <name>Codex Diff Review</name>
-  <version>0.4.16</version>
+  <version>0.4.17</version>
   <vendor>Local tools</vendor>
   <description><![CDATA[Preview and review local AI coding changes in IntelliJ IDEA.<p>Windows and companion snapshot scripts required.]]></description>
-  <change-notes><![CDATA[<ul><li>Use the public IDEA lifecycle listener to start the Windows companion.</li><li>Navigate to review files using the public editor APIs and attach inline review after the editor loads.</li><li>Supported IntelliJ platform builds: 253-263.*.</li></ul>]]></change-notes>
+  <change-notes><![CDATA[<ul><li>Follow Codex apply_patch and terminal edits in IDEA, including PowerShell and Python.</li><li>Use F7 and Shift+F7 to navigate changes across lines and files. Review and revert become available once the shared batch snapshot is complete.</li><li>On Windows, download the updated companion scripts and rerun Install.ps1. In Codex Settings &gt; Hooks, review and trust PostToolUse. See <a href="https://github.com/keiithw/codex-switch-to-idea#live-follow">the installation guide</a>.</li></ul>]]></change-notes>
   <idea-version since-build="253" until-build="263.*"/>
   <depends>com.intellij.modules.platform</depends>
   <extensions defaultExtensionNs="com.intellij">
