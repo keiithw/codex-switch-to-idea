@@ -1,17 +1,17 @@
 package codex.batchreview;
 
-import com.intellij.ide.ApplicationInitializedListener;
+import com.intellij.ide.AppLifecycleListener;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.diagnostic.Logger;
-import kotlin.Unit;
-import kotlin.coroutines.Continuation;
+
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.stream.Stream;
 
 /** Ties the Windows O/D listener started by this IDE to the application lifetime. */
@@ -22,17 +22,16 @@ public final class CodexListenerLifecycleService implements Disposable {
     /** Child process owned by this IDEA instance. */
     private Process ownedProcess;
 
-    /** Starts the installed companion after application initialization, including the welcome screen. */
-    public static final class Startup implements ApplicationInitializedListener {
+    /** Starts the Windows companion when IDEA creates its application frame. */
+    public static final class Startup implements AppLifecycleListener {
         @Override
-        public Object execute(Continuation<? super Unit> continuation) {
+        public void appFrameCreated(List<String> commandLineArgs) {
             // Resolve the same installed runtime used by the review actions.
             Path runtime = ReviewBatchAction.runtimeDirectory(System.getenv("LOCALAPPDATA"));
             if (runtime != null) {
                 ApplicationManager.getApplication().getService(CodexListenerLifecycleService.class)
                         .startIfAvailable(runtime);
             }
-            return Unit.INSTANCE;
         }
     }
 

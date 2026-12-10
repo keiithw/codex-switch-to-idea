@@ -25,6 +25,7 @@ import com.intellij.openapi.editor.colors.EditorFontType;
 import com.intellij.openapi.editor.ex.EditorEx;
 import com.intellij.openapi.editor.markup.*;
 import com.intellij.openapi.fileEditor.*;
+import com.intellij.util.messages.MessageBusConnection;
 import com.intellij.openapi.progress.EmptyProgressIndicator;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
@@ -562,6 +563,10 @@ public final class ReviewBatchAction extends DumbAwareAction {
         private final List<Hunk> hunks;
         private int index;
         private Editor editor;
+        /** Subscription used while a requested editor tab is opening. */
+        private MessageBusConnection openingEditor;
+        /** Invalidates delayed editor callbacks after moving to another hunk or closing the review. */
+        private long editorRequest;
         private Inlay<?> bar;
         private RangeHighlighter highlight;
         private EditorMouseListener listener;
@@ -579,6 +584,12 @@ public final class ReviewBatchAction extends DumbAwareAction {
         }
 
         void clear() {
+            // Cancel the pending tab subscription and invalidate any queued decoration.
+            editorRequest++;
+            if (openingEditor != null) {
+                openingEditor.disconnect();
+                openingEditor = null;
+            }
             if (bar != null) bar.dispose();
             if (highlight != null) highlight.dispose();
             // Remove the old editor bindings before moving or closing the review.
@@ -620,9 +631,40 @@ public final class ReviewBatchAction extends DumbAwareAction {
             int end = live ? hunk.end : hunk.snapshotEnd;
             boolean deletedFile = !file.hasAfter;
             if (deletedFile) end = file.before.length();
-            editor = FileEditorManager.getInstance(project).openTextEditor(
-                    new OpenFileDescriptor(project, target, start), true);
-            if (editor == null) return;
+            int highlightEnd = end;
+            long request = editorRequest;
+            var manager = FileEditorManager.getInstance(project);
+            var descriptor = new OpenFileDescriptor(project, target, start);
+            // Observe the target tab before navigating so asynchronous editors can complete the review.
+            var application = com.intellij.openapi.application.ApplicationManager.getApplication();
+            Runnable attach = () -> {
+                if (editorRequest != request || project.getUserData(ACTIVE_REVIEW) != this
+                        || openingEditor == null) return;
+                if (!(manager.getSelectedEditor(target) instanceof TextEditor textEditor)) return;
+                openingEditor.disconnect();
+                openingEditor = null;
+                Editor opened = textEditor.getEditor();
+                manager.runWhenLoaded(opened, () -> {
+                    // A later navigation can supersede this editor while it is still loading.
+                    if (opened.isDisposed() || editorRequest != request
+                            || project.getUserData(ACTIVE_REVIEW) != this) return;
+                    descriptor.navigateIn(opened);
+                    editor = opened;
+                    decorate(hunk, live, deletedFile, start, highlightEnd);
+                });
+            };
+            openingEditor = project.getMessageBus().connect();
+            openingEditor.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, new FileEditorManagerListener() {
+                @Override public void fileOpened(FileEditorManager source, VirtualFile opened) {
+                    if (target.equals(opened)) application.invokeLater(attach, project.getDisposed());
+                }
+            });
+            descriptor.navigate(true);
+            attach.run();
+        }
+
+        /** Adds the navigation actions and review decorations after the target editor has loaded. */
+        private void decorate(Hunk hunk, boolean live, boolean deletedFile, int start, int end) {
             // Bind navigation only on the editor showing the active review hunk.
             nextHunk.registerCustomShortcutSet(new CustomShortcutSet(KeyEvent.VK_F7), editor.getContentComponent());
             previousHunk.registerCustomShortcutSet(new CustomShortcutSet(
