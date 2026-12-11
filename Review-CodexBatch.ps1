@@ -1,6 +1,6 @@
 # Run with PowerShell 7. A batch is explicit and bound to one Git repository.
 param(
-    [Parameter(Mandatory)][ValidateSet('Start','Finish','Open')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Start','Pin','Export','Finish','Open')][string]$Action,
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][ValidatePattern('^[\p{L}\p{N}_][\p{L}\p{N}_-]{0,63}$')][string]$Batch
 )
@@ -147,13 +147,20 @@ try {
             $endRevision = $savedEnd
         }
         else {
+            if ($Action -eq 'Export') { throw 'Pin the end snapshot before exporting the batch.' }
             $revision = Get-ReviewRevision
             Assert-ReviewRevision $baseline $revision
             $tree = New-ReviewTree
             Assert-ReviewRevision $revision (Get-ReviewRevision) -Exact
             @{Repository=$script:root; Baseline=$baseline.Tree; Tree=$tree; Head=$revision.Head; Branch=$revision.Branch} |
-                ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding utf8NoBOM
+                ConvertTo-Json | Set-Content -LiteralPath ($pending + '.tmp') -Encoding utf8NoBOM
+            Move-Item -LiteralPath ($pending + '.tmp') -Destination $pending -Force
             $endRevision = $revision
+        }
+        # Pinning fixes the batch boundary before the next writer uses the worktree.
+        if ($Action -eq 'Pin') {
+            Write-Output $pending
+            return
         }
         # Decode the NUL-delimited path list without Git quoting Unicode names.
         $rawList = Join-Path $state 'changed.bin'
@@ -174,7 +181,8 @@ try {
         }
         @{Files=$script:changed; Baseline=$baseline.Tree; End=$tree; Branch=$baseline.Branch; Head=$baseline.Head;
           EndHead=$endRevision.Head; EndBranch=$endRevision.Branch} |
-            ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
+            ConvertTo-Json | Set-Content -LiteralPath ($manifest + '.tmp') -Encoding utf8NoBOM
+        Move-Item -LiteralPath ($manifest + '.tmp') -Destination $manifest -Force
         Write-Output $manifest
     }
 }

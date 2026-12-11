@@ -6,11 +6,11 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 ## 实时跟随与钩子升级
 
-0.4.18 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。终端写入返回时，钩子保存当时的文件内容，后台生成预览，IDEA 随后高亮本次变更。已识别的只读命令直接跳过快照处理，包括简单的 PowerShell 读取接 Select-Object -First 或 -Last。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
+0.4.19 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。终端写入返回时，钩子保存当时的文件内容，后台生成预览，IDEA 随后高亮本次变更。已识别的只读命令直接跳过快照处理，包括简单的 PowerShell 读取接 Select-Object -First 或 -Last。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
 
 1. 下载并解压最新 GitHub 仓库 ZIP，在该目录执行 `.\Install.ps1`，更新配套脚本并注册 `PostToolUse`。
 2. 在 Codex Settings → Hooks（CLI 为 `/hooks`）审阅并信任新的 `PostToolUse`。确认匹配规则包含 `Bash`、`exec_command` 和 `apply_patch`。如未看到新条目，重启 Codex。
-3. 在 IDEA 安装 0.4.18 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、共享快照生成后，审查操作恢复。
+3. 在 IDEA 安装 0.4.19 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、共享快照生成后，审查操作恢复。
 
 终端预览在命令返回后比较文件内容。忽略规则排除的未跟踪文件和命令返回后才发生的后台写入不在实时预览范围内。
 
@@ -24,7 +24,7 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
 2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
-3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.18.zip`，重启 IDEA。
+3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.19.zip`，重启 IDEA。
 4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 5. 安装器会自动执行安装检查。完成信任和重启 IDEA 后重新运行检查，并按 [安装后检查流程](INSTALL-CHECK.md) 完成功能验收。报告中的 PENDING 需要继续处理。
 
@@ -91,7 +91,7 @@ R 由 IDEA 插件提供。优先使用 Ctrl+Alt+R，Alt+Shift+R 也可用作备�
 
 `UserPromptSubmit` 不加入写入列表。`PreToolUse` 在文件编辑或可能写入的 Shell 命令前建立或加入共享快照，已知的简单只读命令不加入。任意脚本无法可靠判断是否只读，因此复杂 Shell 会保守计入。编辑补丁根据目标路径定位仓库；Shell 在多仓库工作区运行时可能覆盖其直接子仓库。
 
-每个仓库维护独立的“会话 ID + 回合 ID”列表。A、B 同时写入同一仓库时共用基线，A 结束先移出列表，B 还在则快照继续。最后一位退出、列表归零时才执行 Finish。中断或会话关闭通过本机队列安排收尾，未收到终止事件的异常退出可能留在列表内，不能仅凭无输出就自动移除。
+每个仓库维护独立的“会话 ID + 回合 ID”列表。A、B 同时写入同一仓库时共用基线，A 结束先移出列表，B 还在则快照继续。最后一位退出时，Stop 将批次移入本地收尾队列并返回。后台先固定结束树，再生成审查结果。同一仓库下一次写入前会确保上一批结束树已经固定。中断和会话关闭也通过本地队列收尾。未收到终止事件的异常退出可能仍留在参与者列表。
 
 查看活动批次和会话列表：
 
@@ -116,6 +116,19 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --statu
 更新 Hooks 后到 Codex Settings → Hooks 检查信任状态。卸载 Hooks 时仅移除本工具命令（或标记 `codex-switch-to-idea:shared-batch`、`codex-switch-to-idea:completion-ding`）对应的处理器，保留其他 Hooks。应先等活动快照收尾，再删除运行目录。
 
 右键通知区域图标 → Exit Codex to IDEA 可退出后台监听。取消自启时，用 Win+R 打开 `shell:startup`，删除 Start Codex to IDEA.lnk。IDEA 插件可在 Settings → Plugins 卸载，自定义的 R 键位可在 Keymap 恢复。
+
+## 测量 Codex 钩子耗时
+
+在独立的 PowerShell 窗口开始采样，然后在 Codex 中执行一次代表性的会话任务。跑完后返回同一个 PowerShell 窗口查看报告。
+
+```powershell
+$hookScript = Join-Path $env:LOCALAPPDATA 'CodexSwitch2IDEA\codex-batch-hooks.py'
+python $hookScript --diagnostics start
+# Codex 会话任务结束后
+python $hookScript --diagnostics stop
+```
+
+采样默认关闭，开启后 15 分钟自动结束。`--diagnostics report` 可随时查看已完成的样本，包括跨出采样窗口后才完成的钩子。报告按事件列出次数、累计耗时和最慢一次。Python 耗时从脚本入口开始。能读取到 PowerShell 父进程时，Shell 耗时从 PowerShell 创建到钩子处理完成，已包含 Python 耗时。报告只计算已完成的钩子和后台工作进程，会话总耗时需单独计时。后台耗时可与前台重叠。采样窗口会覆盖本机所有会话执行的这组钩子，仅存事件、工具类型和耗时在安装目录的 `hook-diagnostics`。
 
 ## 故障处理
 

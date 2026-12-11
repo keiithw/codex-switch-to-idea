@@ -57,6 +57,14 @@ with tempfile.TemporaryDirectory(prefix='codex-hooks-test-') as temporary:
         result = subprocess.check_output([sys.executable, str(runtime / 'codex-batch-hooks.py'), '--status'], text=True)
         return json.loads(result)
 
+    def wait_for_pending_reviews(predicate):
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if predicate(state()):
+                return
+            time.sleep(0.15)
+        raise AssertionError(state())
+
     # Chat-only and known read-only shell activity never joins the writer list.
     event('UserPromptSubmit', 'reader-chat', 'r1')
     read_result = subprocess.run([sys.executable, str(runtime / 'codex-batch-hooks.py')],
@@ -106,6 +114,7 @@ with tempfile.TemporaryDirectory(prefix='codex-hooks-test-') as temporary:
     (repos[0] / 'Sample.java').write_text('original\npre-existing\nchat-a edit\nchat-b edit\n', encoding='utf-8')
     event('Stop', 'chat-b', 't2')
     assert state()['active'] == []
+    wait_for_pending_reviews(lambda status: not status['pending'])
     manifests = list((runtime / 'review-batches').glob('*/review.json'))
     assert len(manifests) == 2
     first = runtime / 'review-batches' / original_batches[str(repos[0]).lower()]
@@ -121,6 +130,7 @@ with tempfile.TemporaryDirectory(prefix='codex-hooks-test-') as temporary:
     # A later unchanged batch closes without replacing the last useful IDEA review batch.
     event('PreToolUse', 'chat-c', 't3')
     event('Stop', 'chat-c', 't3')
+    wait_for_pending_reviews(lambda status: not status['pending'])
     assert len(list((runtime / 'review-batches').glob('*/review.json'))) == 2
     assert len(list((runtime / 'review-batches').glob('*/no-changes.json'))) == 2
 
@@ -137,6 +147,7 @@ with tempfile.TemporaryDirectory(prefix='codex-hooks-test-') as temporary:
     else:
         raise AssertionError('Interrupt did not remove the interrupted turn')
     event('Stop', 'chat-e', 't5', repos[0])
+    wait_for_pending_reviews(lambda status: not status['pending'])
     assert state()['active'] == []
 
     # Persist a Finish failure, then retry it from a duplicate Stop without losing the baseline.
@@ -144,15 +155,13 @@ with tempfile.TemporaryDirectory(prefix='codex-hooks-test-') as temporary:
     expected_batch = state()['active'][0]['batch']
     settings_path = runtime / 'hook-settings.json'
     settings_path.write_text(json.dumps({'powershell': str(root / 'missing.exe')}), encoding='utf-8')
-    result = subprocess.run([sys.executable, str(runtime / 'codex-batch-hooks.py')],
-                            input=json.dumps({'hook_event_name': 'Stop', 'session_id': 'chat-f', 'turn_id': 't6'}),
-                            capture_output=True, text=True)
-    assert 'systemMessage' in json.loads(result.stdout)
-    rows = state()['active']
-    assert rows[0]['phase'] == 'finish-failed' and rows[0]['batch'] == expected_batch
+    event('Stop', 'chat-f', 't6', repos[0])
+    wait_for_pending_reviews(lambda status: any(job['batch'] == expected_batch and job['error']
+                                               for job in status['pending']))
+    assert state()['active'] == []
     settings_path.write_text(json.dumps(SETTINGS), encoding='utf-8')
     event('Stop', 'chat-f', 't6', repos[0])
-    assert state()['active'] == []
+    wait_for_pending_reviews(lambda status: not status['pending'])
     assert [digest(repo / '.git' / 'index') for repo in repos] == index_hashes
     print('PASS: chat-only exclusion, read-only exclusion, targeted patch roots, concurrent joins, shared baseline, independent repositories, duplicate events, old-turn Stop, '
           'last-participant Finish, multi-file edits, no-change filtering, interrupt, Finish retry, unchanged real indexes.')

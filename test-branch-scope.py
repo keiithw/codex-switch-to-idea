@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 HOME = Path(__file__).resolve().parent
@@ -80,6 +81,9 @@ with tempfile.TemporaryDirectory(prefix='codex-branch-test-') as temporary:
     event('Stop', 'writer-a', 'a1')
     assert not (new / 'review.json').exists()
     event('Stop', 'writer-b', 'b1')
+    deadline = time.monotonic() + 45
+    while not (new / 'review.json').exists() and time.monotonic() < deadline:
+        time.sleep(0.15)
     manifest = json.loads((new / 'review.json').read_text(encoding='utf-8-sig'))
     assert manifest['Files'] == ['Sample.java']
     assert (new / 'before' / 'Sample.java').read_text().endswith('old-branch edit carried by Git\n')

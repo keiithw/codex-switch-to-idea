@@ -4,7 +4,12 @@ SQLite's transaction lock serializes membership changes and snapshot commands.
 Only IDs, paths and lifecycle events are persisted, never prompt contents.
 """
 
+import time
+# Measure Python-side time from script entry, including the imports below.
+SCRIPT_STARTED = time.perf_counter()
+
 import argparse
+from contextlib import closing, contextmanager
 import hashlib
 from datetime import datetime
 import unicodedata
@@ -16,7 +21,6 @@ import shlex
 import sqlite3
 import subprocess
 import sys
-import time
 import uuid
 
 
@@ -65,6 +69,11 @@ def connect(home):
         CREATE TABLE IF NOT EXISTS closed_turns (
             session TEXT NOT NULL, turn TEXT NOT NULL, PRIMARY KEY (session, turn)
         );
+        CREATE TABLE IF NOT EXISTS finish_jobs (
+            batch TEXT PRIMARY KEY, repo TEXT NOT NULL, participants TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0, error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS finish_jobs_repo ON finish_jobs(repo, pinned);
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY, at TEXT NOT NULL, event TEXT NOT NULL,
             repo TEXT, batch TEXT, session TEXT, turn TEXT, detail TEXT
@@ -168,14 +177,14 @@ def write_repositories(payload):
 
 def snapshot(home, settings, action, repo, batch):
     directory = home / 'review-batches' / batch
-    if action == 'Finish' and ((directory / 'review.json').exists() or (directory / 'no-changes.json').exists()):
+    if action == 'Export' and ((directory / 'review.json').exists() or (directory / 'no-changes.json').exists()):
         return
     command = [settings['powershell'], '-NoProfile', '-NonInteractive', '-File',
                str(home / 'Review-CodexBatch.ps1'), action, repo, batch]
     result = subprocess.run(command, capture_output=True, timeout=240,
                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     # PowerShell scripts can return a success exit code after a terminating error, so verify the artifact.
-    expected = directory / ('baseline.json' if action == 'Start' else 'review.json')
+    expected = directory / {'Start': 'baseline.json', 'Pin': 'pending-finish.json', 'Export': 'review.json'}[action]
     if result.returncode != 0 or not expected.is_file():
         if (directory / 'branch-conflict.json').is_file():
             raise BranchScopeChanged('Batch branch identity changed: ' + batch)
@@ -223,28 +232,87 @@ def invalidate_batch(db, home, row, clear_members=True):
         db.execute("UPDATE batches SET phase='scope-conflict' WHERE repo=?", (row['repo'],))
 
 
-def finish_batch(db, home, settings, row):
+def queue_finish(db, row):
+    """Move the batch and its participants to the durable queue in the same transaction."""
     repo, batch = row['repo'], row['batch']
-    db.execute("UPDATE batches SET phase='finishing', error=NULL WHERE repo=?", (repo,))
-    try:
-        snapshot(home, settings, 'Finish', repo, batch)
+    participants = [dict(item) for item in db.execute('SELECT * FROM members WHERE repo=?', (repo,))]
+    db.execute('INSERT INTO finish_jobs(batch,repo,participants) VALUES(?,?,?)',
+               (batch, repo, json.dumps(participants)))
+    db.execute('DELETE FROM members WHERE repo=?', (repo,))
+    db.execute('DELETE FROM batches WHERE repo=?', (repo,))
+
+
+@contextmanager
+def finish_lock(path):
+    """Serialize snapshot boundaries or exports without locking the session database."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=300)) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        yield
+
+
+def repository_finish_lock(home, repo):
+    """Share the end snapshot boundary between the worker and the next writer."""
+    key = hashlib.sha256(repo.encode()).hexdigest()
+    return finish_lock(home / 'hook-finish-locks' / (key + '.sqlite'))
+
+
+class EndSnapshotPending(RuntimeError):
+    """A retryable pin failure must not let a newer write enter the old snapshot."""
+
+
+def pin_finish_jobs(db, home, settings, repo):
+    """Freeze queued end trees while the caller holds the repository lock."""
+    for job in db.execute('SELECT * FROM finish_jobs WHERE repo=? AND pinned=0 ORDER BY rowid', (repo,)).fetchall():
+        batch = job['batch']
         folder = home / 'review-batches' / batch
-        # Retain all participants with the batch, including those who left before the final turn.
-        participants = [dict(item) for item in db.execute('SELECT * FROM members WHERE repo=?', (repo,))]
-        (folder / 'hook-sessions.json').write_text(json.dumps(participants, indent=2), encoding='utf-8')
-        manifest = folder / 'review.json'
-        if manifest.exists() and not json.loads(manifest.read_text(encoding='utf-8-sig'))['Files']:
-            manifest.replace(folder / 'no-changes.json')
-        audit(db, 'finished', repo, batch, detail=str(len(participants)))
-        db.execute('DELETE FROM members WHERE repo=?', (repo,))
-        db.execute('DELETE FROM batches WHERE repo=?', (repo,))
-    except BranchScopeChanged:
-        invalidate_batch(db, home, row)
-        raise
-    except Exception as error:
-        db.execute("UPDATE batches SET phase='finish-failed', error=? WHERE repo=?", (str(error), repo))
-        audit(db, 'finish-failed', repo, batch, detail=str(error))
-        raise
+        try:
+            # A recovered legacy job may already have completed its immutable export.
+            if not ((folder / 'review.json').is_file() or (folder / 'no-changes.json').is_file()):
+                snapshot(home, settings, 'Pin', repo, batch)
+        except BranchScopeChanged:
+            atomic_preview_json(folder / 'hook-sessions.json', json.loads(job['participants']))
+            audit(db, 'scope-invalidated', repo, batch)
+            db.execute('DELETE FROM finish_jobs WHERE batch=?', (batch,))
+        except Exception as error:
+            db.execute('UPDATE finish_jobs SET error=? WHERE batch=?', (str(error), batch))
+            audit(db, 'finish-failed', repo, batch, detail=str(error))
+            raise EndSnapshotPending(f'Could not pin the previous IDEA review for {repo}: {error}') from error
+        else:
+            db.execute('UPDATE finish_jobs SET pinned=1, error=NULL WHERE batch=?', (batch,))
+
+
+def drain_finish_jobs(home, settings, db):
+    """Publish queued reviews from pinned trees without holding the session database write lock."""
+    with finish_lock(home / 'hook-finish-worker.sqlite'):
+        # Pin all available repositories before spending time exporting any one review.
+        repos = db.execute('SELECT DISTINCT repo FROM finish_jobs WHERE pinned=0').fetchall()
+        for row in repos:
+            repo = row['repo']
+            with repository_finish_lock(home, repo), db:
+                try:
+                    pin_finish_jobs(db, home, settings, repo)
+                except EndSnapshotPending:
+                    # Persist the failure so an unrelated repository can still finish.
+                    pass
+        for job in db.execute('SELECT * FROM finish_jobs WHERE pinned=1 ORDER BY rowid').fetchall():
+            repo, batch = job['repo'], job['batch']
+            folder = home / 'review-batches' / batch
+            try:
+                participants = json.loads(job['participants'])
+                atomic_preview_json(folder / 'hook-sessions.json', participants)
+                snapshot(home, settings, 'Export', repo, batch)
+                manifest = folder / 'review.json'
+                if manifest.exists() and not json.loads(manifest.read_text(encoding='utf-8-sig'))['Files']:
+                    manifest.replace(folder / 'no-changes.json')
+            except Exception as error:
+                with db:
+                    db.execute('UPDATE finish_jobs SET error=? WHERE batch=?', (str(error), batch))
+                    audit(db, 'finish-failed', repo, batch, detail=str(error))
+            else:
+                with db:
+                    audit(db, 'finished', repo, batch, detail=str(len(participants)))
+                    db.execute('DELETE FROM finish_jobs WHERE batch=?', (batch,))
 
 
 def begin(db, home, settings, payload):
@@ -253,62 +321,67 @@ def begin(db, home, settings, payload):
     joined = []
     failures = []
     for repo in roots:
-        db.execute('BEGIN IMMEDIATE')
-        try:
-            if db.execute('SELECT 1 FROM closed_turns WHERE session=? AND turn=?', (session, turn)).fetchone():
+        with repository_finish_lock(home, repo):
+            try:
+                # Drain only this repository's pending pins before holding the session write lock for Start.
+                while True:
+                    db.execute('BEGIN IMMEDIATE')
+                    legacy = db.execute(
+                        "SELECT * FROM batches WHERE repo=? AND phase IN ('finishing', 'finish-failed')",
+                        (repo,)).fetchone()
+                    if legacy:
+                        queue_finish(db, legacy)
+                    if not db.execute('SELECT 1 FROM finish_jobs WHERE repo=? AND pinned=0', (repo,)).fetchone():
+                        break
+                    db.commit()
+                    pin_finish_jobs(db, home, settings, repo)
+                    db.commit()
+                if db.execute('SELECT 1 FROM closed_turns WHERE session=? AND turn=?', (session, turn)).fetchone():
+                    db.commit()
+                    continue
+                row = db.execute('SELECT * FROM batches WHERE repo=?', (repo,)).fetchone()
+                carried = []
+                previous = None
+                if row and (row['phase'] == 'scope-conflict' or not scope_matches(home, row)):
+                    # Carry still-active participants into a fresh baseline on the current branch.
+                    carried = db.execute('SELECT * FROM members WHERE repo=? AND exited IS NULL', (repo,)).fetchall()
+                    previous = row
+                    invalidate_batch(db, home, row, clear_members=False)
+                    row = None
+                if not row:
+                    batch = new_batch_id(session)
+                    snapshot(home, settings, 'Start', repo, batch)
+                    if previous:
+                        db.execute('DELETE FROM batches WHERE repo=?', (repo,))
+                        db.execute('DELETE FROM members WHERE repo=?', (repo,))
+                        for member in carried:
+                            db.execute('INSERT INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
+                                       (repo, member['session'], member['turn'], now()))
+                    db.execute('INSERT INTO batches(repo,batch,started) VALUES(?,?,?)', (repo, batch, now()))
+                    audit(db, 'started', repo, batch, session, turn)
+                else:
+                    batch = row['batch']
+                inserted = db.execute('INSERT OR IGNORE INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
+                                      (repo, session, turn, now())).rowcount
+                if inserted or previous:
+                    audit(db, 'joined', repo, batch, session, turn)
                 db.commit()
-                continue
-            row = db.execute('SELECT * FROM batches WHERE repo=?', (repo,)).fetchone()
-            if row and row['phase'] == 'finish-failed':
-                # A valid pinned end tree can still be exported even if the checkout has changed since failure.
-                try:
-                    finish_batch(db, home, settings, row)
-                except BranchScopeChanged:
-                    pass
-                row = None
-            carried = []
-            previous = None
-            if row and (row['phase'] == 'scope-conflict' or not scope_matches(home, row)):
-                # Carry still-active participants into a fresh baseline on the current branch.
-                carried = db.execute('SELECT * FROM members WHERE repo=? AND exited IS NULL', (repo,)).fetchall()
-                previous = row
-                invalidate_batch(db, home, row, clear_members=False)
-                row = None
-            if row and row['phase'] != 'recording':
-                # A failed finalization must succeed before a new baseline can replace it.
-                finish_batch(db, home, settings, row)
-                row = None
-            if not row:
-                batch = new_batch_id(session)
-                snapshot(home, settings, 'Start', repo, batch)
-                if previous:
-                    db.execute('DELETE FROM batches WHERE repo=?', (repo,))
-                    db.execute('DELETE FROM members WHERE repo=?', (repo,))
-                    for member in carried:
-                        db.execute('INSERT INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
-                                   (repo, member['session'], member['turn'], now()))
-                db.execute('INSERT INTO batches(repo,batch,started) VALUES(?,?,?)', (repo, batch, now()))
-                audit(db, 'started', repo, batch, session, turn)
-            else:
-                batch = row['batch']
-            inserted = db.execute('INSERT OR IGNORE INTO members(repo,session,turn,entered) VALUES(?,?,?,?)',
-                                  (repo, session, turn, now())).rowcount
-            if inserted or previous:
-                audit(db, 'joined', repo, batch, session, turn)
-            db.commit()
-            if inserted or previous:
-                joined.append({'repository': repo, 'batch': batch})
-        except Exception as error:
-            # Keep a failed finishing batch so a later call can retry rather than overwrite the baseline.
-            db.commit()
-            failures.append(str(error))
+                if inserted or previous:
+                    joined.append({'repository': repo, 'batch': batch})
+            except EndSnapshotPending:
+                db.commit()
+                raise
+            except Exception as error:
+                # Preserve detached jobs and any pin failure for a later retry.
+                db.commit()
+                failures.append(str(error))
     return joined, failures
 
 
-def end(db, home, settings, payload):
+def end(db, payload):
+    """Detach the last participant's batch and durably enqueue its review."""
     session = payload['session_id']
     turn = payload.get('turn_id')
-    failures = []
     db.execute('BEGIN IMMEDIATE')
     try:
         clause = 'session=? AND exited IS NULL' + (' AND turn=?' if turn else '')
@@ -323,23 +396,15 @@ def end(db, home, settings, payload):
                                    (member['repo'],)).fetchone()[0]
             audit(db, 'left', member['repo'], row['batch'], session, member['turn'], str(remaining))
             if remaining == 0:
-                try:
-                    finish_batch(db, home, settings, row)
-                except Exception as error:
-                    failures.append(str(error))
-        # Duplicate Stop can retry a prior failed Finish even after membership has been removed.
-        failed = db.execute("SELECT * FROM batches WHERE phase='finish-failed'").fetchall()
-        if not failures:
-            for row in failed:
-                try:
-                    finish_batch(db, home, settings, row)
-                except Exception as error:
-                    failures.append(str(error))
+                queue_finish(db, row)
+        # Recover synchronous failures from the installed version on the next close event.
+        for row in db.execute("SELECT * FROM batches WHERE phase IN ('finishing', 'finish-failed')").fetchall():
+            queue_finish(db, row)
         db.commit()
     except BaseException:
         db.rollback()
         raise
-    return failures
+    return bool(db.execute('SELECT 1 FROM finish_jobs LIMIT 1').fetchone())
 
 
 def preview_git(repo, *args):
@@ -507,6 +572,132 @@ def atomic_preview_json(path, value):
         temporary.unlink(missing_ok=True)
 
 
+def diagnostics_capture(root):
+    """Read the latest local capture, if one has been started."""
+    try:
+        capture = json.loads((root / 'capture.json').read_text(encoding='utf-8'))
+        if (not isinstance(capture, dict)
+                or not re.fullmatch(r'[0-9a-f]{32}', str(capture.get('id')))
+                or not isinstance(capture.get('until'), (int, float))):
+            raise ValueError('Invalid hook diagnostics capture')
+        return capture
+    except FileNotFoundError:
+        return None
+
+
+def diagnostics_control(root, action):
+    """Start, report on, or stop a 15-minute capture without altering hook settings."""
+    capture = diagnostics_capture(root)
+    if action == 'start':
+        if capture and time.time() < capture['until']:
+            print('Diagnostics already active. Use --diagnostics report or stop.')
+            return
+        capture = {'id': uuid.uuid4().hex, 'until': time.time() + 15 * 60}
+        (root / capture['id']).mkdir(parents=True)
+        atomic_preview_json(root / 'capture.json', capture)
+        print('Diagnostics started for 15 minutes. Run your task, then use --diagnostics stop.')
+        return
+    if not capture:
+        print('No capture yet. Use --diagnostics start.')
+        return
+    # Freeze the capture window while allowing hooks already in flight to finish writing their samples.
+    if action == 'stop' and time.time() < capture['until']:
+        capture['until'] = time.time()
+        atomic_preview_json(root / 'capture.json', capture)
+    samples = {}
+    for path in (root / capture['id']).glob('*.json'):
+        row = json.loads(path.read_text(encoding='utf-8'))
+        key = (row['process'], row['event'], row['tool'], row['route'])
+        samples.setdefault(key, []).append(row)
+    print('Capture active.' if time.time() < capture['until'] else 'Capture closed.')
+    print(f"{'Process':<12} {'Event':<17} {'Tool':<14} {'Route':<10} {'Count':>6} "
+          f"{'Python total':>13} {'Python max':>11} {'Shell count':>11} {'Shell total':>11} {'Shell max':>10}")
+    for (process, event, tool, route), rows in sorted(samples.items()):
+        times = [row['ms'] for row in rows]
+        shell = [row['shell_ms'] for row in rows if 'shell_ms' in row]
+        shell_total = f'{sum(shell):.2f}' if shell else '-'
+        shell_max = f'{max(shell):.2f}' if shell else '-'
+        print(f'{process:<12} {event:<17} {tool:<14} {route:<10} {len(times):>6} '
+              f'{sum(times):>13.2f} {max(times):>11.2f} {len(shell):>11} {shell_total:>11} {shell_max:>10}')
+    print('Durations are in milliseconds. Shell time includes Python time.')
+    if not samples:
+        print('No completed hooks or workers recorded yet.')
+
+
+def powershell_elapsed_ms(finished_ns):
+    """Measure a Windows PowerShell parent from process creation to hook completion."""
+    if os.name != 'nt':
+        return None
+
+    # The wrapper stays alive while Python runs. Read only its image name and creation time.
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    process = kernel.OpenProcess(0x1000, False, os.getppid())  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return None
+    try:
+        image = ctypes.create_unicode_buffer(32768)
+        capacity = wintypes.DWORD(len(image))
+        if not kernel.QueryFullProcessImageNameW(process, 0, image, ctypes.byref(capacity)):
+            return None
+        if Path(image.value).name.lower() not in ('powershell.exe', 'pwsh.exe'):
+            return None
+        created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(process, ctypes.byref(created), ctypes.byref(exited),
+                                      ctypes.byref(kernel_time), ctypes.byref(user_time)):
+            return None
+        # Windows FILETIME counts 100 ns intervals from 1601. Convert to Unix nanoseconds.
+        started_ns = ((created.dwHighDateTime << 32) | created.dwLowDateTime) * 100 - 11_644_473_600_000_000_000
+        elapsed = (finished_ns - started_ns) / 1_000_000
+        return round(elapsed, 3) if elapsed >= 0 else None
+    finally:
+        kernel.CloseHandle(process)
+
+
+def run_with_diagnostics(home, args):
+    """Measure the foreground hook and detached worker processes independently."""
+    root = home / 'hook-diagnostics'
+    try:
+        capture = diagnostics_capture(root)
+    except (OSError, ValueError):
+        # Diagnostic storage must never prevent the hook from handling the event.
+        capture = None
+    if not capture or time.time() >= capture['until']:
+        run_hook(home, args, None)
+        return
+
+    # Keep only fixed labels and durations. Never copy payload values such as commands or paths.
+    if args.drain or args.drain_previews:
+        event = 'Preview worker' if args.drain_previews else 'Finish worker'
+        sample = dict(process='background', event=event, tool='-', route='-')
+    else:
+        sample = dict(process='foreground', event='Unknown', tool='-', route='hook')
+    try:
+        run_hook(home, args, sample)
+    finally:
+        sample['ms'] = round((time.perf_counter() - SCRIPT_STARTED) * 1000, 3)
+        if sample['process'] == 'foreground':
+            try:
+                shell_ms = powershell_elapsed_ms(time.time_ns())
+                if shell_ms is not None:
+                    sample['shell_ms'] = shell_ms
+            except OSError:
+                # Keep the Python timing when the parent cannot be inspected.
+                pass
+        try:
+            atomic_preview_json(root / capture['id'] / (uuid.uuid4().hex + '.json'), sample)
+        except OSError:
+            # Failed diagnostic writes must preserve the hook's result and stdout.
+            pass
+
+
 def validate(payload):
     event = payload.get('hook_event_name')
     if event not in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'Interrupt', 'SessionEnd'):
@@ -521,7 +712,7 @@ def validate(payload):
     return not payload.get('agent_id')
 
 
-def drain(home, settings, db):
+def drain_end_requests(home, db):
     queue = home / 'hook-end-queue'
     queue.mkdir(exist_ok=True)
     for path in sorted(queue.glob('*.json')):
@@ -530,9 +721,7 @@ def drain(home, settings, db):
         except FileNotFoundError:
             # Another worker may already have consumed this durable queue entry.
             continue
-        errors = end(db, home, settings, payload)
-        if errors:
-            raise RuntimeError('; '.join(errors))
+        end(db, payload)
         path.unlink(missing_ok=True)
 
 
@@ -540,6 +729,7 @@ def status(db):
     return {'active': [dict(row) | {'sessions': [dict(member) for member in db.execute(
         'SELECT session,turn,entered FROM members WHERE repo=? AND exited IS NULL', (row['repo'],))]}
         for row in db.execute('SELECT * FROM batches')],
+        'pending': [dict(row) for row in db.execute('SELECT batch,repo,pinned,error FROM finish_jobs ORDER BY rowid')],
         'recent': [dict(row) for row in db.execute('SELECT * FROM history ORDER BY id DESC LIMIT 25')]}
 
 
@@ -548,6 +738,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--home', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('--status', action='store_true')
+    parser.add_argument('--diagnostics', choices=('start', 'report', 'stop'),
+                        help='Measure local hook durations in a temporary capture window.')
     parser.add_argument('--drain', action='store_true')
     parser.add_argument('--drain-previews', action='store_true')
     args = parser.parse_args()
@@ -556,18 +748,33 @@ def main():
         with connect(home) as db:
             print(json.dumps(status(db), ensure_ascii=True, indent=2))
         return
+    if args.diagnostics:
+        diagnostics_control(home / 'hook-diagnostics', args.diagnostics)
+        return
+    run_with_diagnostics(home, args)
+
+
+def run_hook(home, args, sample):
+    """Run the configured hook or worker, with optional timing labels."""
     if args.drain_previews:
         drain_previews(home)
         return
     if args.drain:
         settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
         with connect(home) as db:
-            drain(home, settings, db)
+            drain_end_requests(home, db)
+            drain_finish_jobs(home, settings, db)
         return
     payload = json.load(sys.stdin)
     if not validate(payload):
         print('{}')
         return
+    if sample is not None:
+        # The event is validated above. Limit the tool label to the registered matchers.
+        sample['event'] = payload['hook_event_name']
+        tool = payload.get('tool_name')
+        if tool in ('Bash', 'exec_command', 'apply_patch', 'Edit', 'Write'):
+            sample['tool'] = tool
     if payload['hook_event_name'] == 'UserPromptSubmit':
         # A message or research-only chat is not a writer and must not keep a batch open.
         print(json.dumps({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',
@@ -582,6 +789,8 @@ def main():
             arguments = {'command': arguments}
         command = arguments.get('command', arguments.get('cmd', ''))
         if skip_batch_command(command, arguments.get('workdir') or payload['cwd']):
+            if sample is not None:
+                sample['route'] = 'read-only'
             print('{}')
             return
     settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
@@ -602,9 +811,16 @@ def main():
                 launch_worker(home, '--drain-previews')
             print('{}')
             return
-        drain(home, settings, db)
+        drain_end_requests(home, db)
         if payload['hook_event_name'] == 'PreToolUse':
-            joined, failures = begin(db, home, settings, payload)
+            try:
+                joined, failures = begin(db, home, settings, payload)
+            except EndSnapshotPending as error:
+                print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                    'permissionDecision': 'deny', 'permissionDecisionReason': str(error)}}))
+                return
+            if db.execute('SELECT 1 FROM finish_jobs LIMIT 1').fetchone():
+                launch_worker(home, '--drain')
             if failures:
                 print(json.dumps({'systemMessage': 'Batch hook recording failed: ' + '; '.join(failures)}))
                 return
@@ -613,14 +829,12 @@ def main():
                 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                     'additionalContext': 'Automatic IDEA batch hooks already captured/joined these repository baselines: '
                     + json.dumps(joined) + '. Do not run manual Start/Finish for these repositories. '
-                    'Stop removes only this session/turn; the last participant finishes the shared snapshot. '
+                    'Stop removes only this session/turn; the last participant queues the shared review. '
                     'Report if code edits extend outside these repositories.'}}))
                 return
         else:
-            failures = end(db, home, settings, payload)
-            if failures:
-                print(json.dumps({'systemMessage': 'Batch hook finalization failed: ' + '; '.join(failures)}))
-                return
+            if end(db, payload):
+                launch_worker(home, '--drain')
     print('{}')
 
 
