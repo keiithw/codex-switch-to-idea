@@ -47,6 +47,7 @@ import java.awt.*;
 import java.awt.event.MouseEvent;
 import java.io.IOException;
 import java.nio.file.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.*;
 import java.util.List;
 import java.util.stream.Stream;
@@ -78,7 +79,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 Messages.showInfoMessage(project, "No saved Codex batches were found.", "Codex Batch Review");
                 return;
             }
-            Path batch = chooseBatch(project, root);
+            Path batch = chooseBatch(project, root, runtime);
             if (batch == null) return;
 
             // Finalization can complete while the chooser is open.
@@ -101,11 +102,16 @@ public final class ReviewBatchAction extends DumbAwareAction {
         }
     }
 
-    private static Path chooseBatch(Project project, Path root) {
+    private static Path chooseBatch(Project project, Path root, Path runtime) {
         var batches = new ArrayList<Path>();
         var batchList = new JBList<String>();
         var pending = new JToggleButton("Show pending");
+        var forceFinish = new JButton("Force finish selected...");
         var clearHistory = new JButton("Clear history...");
+        Runnable updateForceFinishButton = () -> {
+            int selected = batchList.getSelectedIndex();
+            forceFinish.setEnabled(pending.isSelected() && selected >= 0 && !completed(batches.get(selected)));
+        };
         Runnable refreshBatches = () -> {
             // Preserve the selected batch when changing the filter, if it is still visible.
             int selected = batchList.getSelectedIndex();
@@ -120,6 +126,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                         .toArray(String[]::new));
                 int index = batches.indexOf(previous);
                 if (!batches.isEmpty()) batchList.setSelectedIndex(Math.max(0, index));
+                updateForceFinishButton.run();
             } catch (IOException failure) {
                 Messages.showErrorDialog(project, failure.getMessage(), "Codex Batch Review");
             }
@@ -184,6 +191,36 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     pending.setText(pending.isSelected() ? "Hide pending" : "Show pending");
                     refreshBatches.run();
                 });
+                forceFinish.addActionListener(event -> {
+                    int selected = batchList.getSelectedIndex();
+                    if (selected < 0 || completed(batches.get(selected))) return;
+                    Path batch = batches.get(selected);
+                    try {
+                        Baseline baseline = new Gson().fromJson(
+                                Files.readString(batch.resolve("baseline.json")), Baseline.class);
+                        int answer = Messages.showYesNoDialog(project,
+                                "Force-finish this batch and include the repository's current files?\n\n"
+                                        + baseline.Repository()
+                                        + "\n\nAny sessions still writing to this batch will be detached.",
+                                "Force Finish Pending Review", Messages.getWarningIcon());
+                        if (answer != Messages.YES) return;
+                        forceFinish.setEnabled(false);
+                        CompletableFuture.runAsync(() -> {
+                            String failure = forceFinishBatch(runtime, batch, baseline.Repository());
+                            SwingUtilities.invokeLater(() -> {
+                                if (failure == null) {
+                                    Messages.showInfoMessage(project, "The review is being prepared in the background.",
+                                            "Codex Batch Review");
+                                } else {
+                                    Messages.showErrorDialog(project, failure, "Codex Batch Review");
+                                }
+                                refreshBatches.run();
+                            });
+                        });
+                    } catch (IOException | RuntimeException failure) {
+                        Messages.showErrorDialog(project, failure.getMessage(), "Codex Batch Review");
+                    }
+                });
                 clearHistory.addActionListener(event -> {
                     try {
                         int archived = archiveHistory(project, root);
@@ -218,10 +255,12 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     setOKActionEnabled(false);
                     int selected = batchList.getSelectedIndex();
                     if (selected < 0) {
+                        forceFinish.setEnabled(false);
                         preview.showRequest(new MessageDiffRequest("No batch selected."));
                         return;
                     }
                     Path batch = batches.get(selected);
+                    forceFinish.setEnabled(pending.isSelected() && !completed(batch));
                     preview.showRequest(new MessageDiffRequest("Review pending."));
                     try {
                         if (!Files.isRegularFile(batch.resolve("review.json"))) return;
@@ -245,6 +284,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 var left = new JBSplitter(true, 0.55f);
                 var batchActions = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
                 batchActions.add(pending);
+                batchActions.add(forceFinish);
                 batchActions.add(clearHistory);
                 var batchPanel = new JPanel(new BorderLayout());
                 batchPanel.add(batchActions, BorderLayout.NORTH);
@@ -280,6 +320,29 @@ public final class ReviewBatchAction extends DumbAwareAction {
 
     private static boolean completed(Path batch) {
         return Files.isRegularFile(batch.resolve("review.json"), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** Provides the Python executable chosen by the companion-script installer. */
+    private record HookSettings(String python) {}
+
+    private static String forceFinishBatch(Path runtime, Path batch, String repository) {
+        try {
+            HookSettings settings = new Gson().fromJson(
+                    Files.readString(runtime.resolve("hook-settings.json")), HookSettings.class);
+            if (settings == null || settings.python() == null || settings.python().isBlank()) {
+                return "Update the companion scripts with Install.ps1 before force-finishing a batch.";
+            }
+            Process process = new ProcessBuilder(settings.python(),
+                    runtime.resolve("codex-batch-hooks.py").toString(),
+                    "--force-finish", repository, batch.getFileName().toString())
+                    .redirectErrorStream(true).start();
+            byte[] output = process.getInputStream().readAllBytes();
+            int exitCode = process.waitFor();
+            if (exitCode == 0) return null;
+            return new String(output, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception failure) {
+            return "Could not force-finish the selected batch: " + failure.getMessage();
+        }
     }
 
     private static List<Path> listBatches(Path root, boolean includePending) throws IOException {

@@ -31,7 +31,10 @@ def configure(codex_home, runtime, powershell, enable_ding=False, dws=None):
     for name in ('codex-batch-hooks.py', 'Review-CodexBatch.ps1'):
         if not (runtime / name).is_file():
             raise FileNotFoundError(name)
-    write_json(runtime / 'hook-settings.json', {'powershell': str(powershell.resolve())})
+    write_json(runtime / 'hook-settings.json', {
+        'powershell': str(powershell.resolve()),
+        'python': str(Path(sys.executable).resolve()),
+    })
     path = codex_home / 'hooks.json'
     config = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     hooks = config.setdefault('hooks', {})

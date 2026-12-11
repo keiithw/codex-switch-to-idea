@@ -242,6 +242,21 @@ def queue_finish(db, row):
     db.execute('DELETE FROM batches WHERE repo=?', (repo,))
 
 
+def force_finish_batch(home, settings, repo, batch):
+    """Detach every participant and pin the selected pending batch under its repository lock."""
+    with repository_finish_lock(home, repo):
+        with connect(home) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM batches WHERE repo=? AND batch=?', (repo, batch)).fetchone()
+            if not row or row['phase'] != 'recording':
+                raise RuntimeError('The selected batch is no longer pending.')
+            queue_finish(db, row)
+            # Pin before releasing the repository lock so later writes start after this batch.
+            pin_finish_jobs(db, home, settings, repo)
+            db.commit()
+    launch_worker(home, '--drain')
+
+
 @contextmanager
 def finish_lock(path):
     """Serialize snapshot boundaries or exports without locking the session database."""
@@ -742,8 +757,13 @@ def main():
                         help='Measure local hook durations in a temporary capture window.')
     parser.add_argument('--drain', action='store_true')
     parser.add_argument('--drain-previews', action='store_true')
+    parser.add_argument('--force-finish', nargs=2, metavar=('REPOSITORY', 'BATCH'))
     args = parser.parse_args()
     home = args.home.resolve()
+    if args.force_finish:
+        settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
+        force_finish_batch(home, settings, args.force_finish[0], args.force_finish[1])
+        return
     if args.status:
         with connect(home) as db:
             print(json.dumps(status(db), ensure_ascii=True, indent=2))
