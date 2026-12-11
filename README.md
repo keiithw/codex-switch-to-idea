@@ -6,11 +6,11 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 ## 实时跟随与钩子升级
 
-0.4.21 增加 Pending 批次强制收尾按钮。0.4.20 在 Marketplace Overview 中提供中英文能力说明。0.4.19 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。终端写入返回时，钩子保存当时的文件内容，后台生成预览，IDEA 随后高亮本次变更。已识别的只读命令直接跳过快照处理，包括简单的 PowerShell 读取接 Select-Object -First 或 -Last。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
+0.4.24 按仓库、会话和回合独立审查，并修复同回合工具重叠的冲突误报。0.4.21 增加 Pending 批次强制收尾按钮。0.4.20 在 Marketplace Overview 中提供中英文能力说明。0.4.19 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。终端写入返回时，钩子保存当时的文件内容，后台生成预览，IDEA 随后高亮本次变更。已识别的只读命令直接跳过快照处理，包括简单的 PowerShell 读取接 Select-Object -First 或 -Last。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
 
 1. 下载并解压最新 GitHub 仓库 ZIP，在该目录执行 `.\Install.ps1`，更新配套脚本并注册 `PostToolUse`。
 2. 在 Codex Settings → Hooks（CLI 为 `/hooks`）审阅并信任新的 `PostToolUse`。确认匹配规则包含 `Bash`、`exec_command` 和 `apply_patch`。如未看到新条目，重启 Codex。
-3. 在 IDEA 安装 0.4.21 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、共享快照生成后，审查操作恢复。
+3. 在 IDEA 安装 0.4.24 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、共享快照生成后，审查操作恢复。
 
 终端预览在命令返回后比较文件内容。忽略规则排除的未跟踪文件和命令返回后才发生的后台写入不在实时预览范围内。
 
@@ -24,7 +24,7 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
 2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
-3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.21.zip`，重启 IDEA。
+3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.24.zip`，重启 IDEA。
 4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 5. 安装器会自动执行安装检查。完成信任和重启 IDEA 后重新运行检查，并按 [安装后检查流程](INSTALL-CHECK.md) 完成功能验收。报告中的 PENDING 需要继续处理。
 
@@ -64,6 +64,7 @@ Hooks 默认写入 `%USERPROFILE%\.codex\hooks.json`；设置了 `CODEX_HOME` �
 |---|---|---|
 | Alt+Shift+O | Codex / ChatGPT 桌面端 | 打开预览文件，尽可能跳到鼠标悬停的源码行 |
 | Alt+Shift+D | Codex / IDEA | 打开最近完成的本机批次，显示 before / after 对比窗口 |
+| Alt+Shift+B | IDEA | 打开批次列表并查看文件差异 |
 | Ctrl+Alt+R / Alt+Shift+R | IDEA | 直接开始审查属于当前项目的最新批次 |
 | Ctrl+Alt+Shift+F11 | IDEA | 在 Codex 桌面端打开当前文件，带上选中行范围或光标行 |
 | Ctrl+Alt+Shift+P | IDEA | 以当前项目目录为工作目录打开 Codex 桌面端 |
@@ -89,9 +90,17 @@ R 由 IDEA 插件提供。优先使用 Ctrl+Alt+R，Alt+Shift+R 也可用作备�
 
 ## 批次如何生成
 
-`UserPromptSubmit` 不加入写入列表。`PreToolUse` 在文件编辑或可能写入的 Shell 命令前建立或加入共享快照，已知的简单只读命令不加入。任意脚本无法可靠判断是否只读，因此复杂 Shell 会保守计入。编辑补丁根据目标路径定位仓库；Shell 在多仓库工作区运行时可能覆盖其直接子仓库。
+`UserPromptSubmit` 不加入写入列表。`PreToolUse` 按目标文件所属的 Git 仓库建立或加入批次。一个会话修改多个仓库时，每个仓库各有一个批次。已识别的只读 Shell 命令跳过快照，Codex 内部目录默认排除。
 
-每个仓库维护独立的“会话 ID + 回合 ID”列表。A、B 同时写入同一仓库时共用基线，A 结束先移出列表，B 还在则快照继续。最后一位退出时，Stop 将批次移入本地收尾队列并返回。后台先固定结束树，再生成审查结果。同一仓库下一次写入前会确保上一批结束树已经固定。中断和会话关闭也通过本地队列收尾。未收到终止事件的异常退出可能仍留在参与者列表。
+Shell 命令按会话选定的仓库取快照。未设置时，使用命令工作目录所属的 Git 仓库。从 dev3 一类多仓库父目录发起 Shell 写入时，请先指定这条命令可能写入的仓库。会话 ID 可从 Codex 聊天链接取得。只传会话 ID 可清除选择。
+
+```powershell
+python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --select-repositories "<会话ID>" "E:\project\fresh\dev3\call_dev3" "E:\project\fresh\dev3\miyi_dev3"
+```
+
+IDEA 批次列表在批次名称旁显示快照所属仓库的完整路径，包括 Pending 批次。
+
+批次按仓库、会话和回合独立记录。每次写入只累积该回合配对的写前与写后内容。并行工具可能写到同一文件、写入前后内容无法连续对应，或工具缺失结束记录时，相关路径标记为归属冲突。Stop 将本回合的批次移入收尾队列，后台生成审查结果。旧版共享批次在同仓库的首次新版写入前固定结束树。
 
 查看活动批次和会话列表：
 
@@ -101,7 +110,7 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --statu
 
 批次关闭后，回到对应 IDEA 项目按 Ctrl+Alt+R 开始审查。相同仓库里的人工编辑也可能进入该时间段的快照。空改动批次不替换最新可审查结果。启用 Hooks 后不要再为同一仓库手动 Start / Finish。
 
-Pending 批次确认其他参与会话已结束后，可在 IDEA 批次列表强制收尾。操作会截断该批次所有参与者，固定当前仓库状态并后台生成审查结果。批次存在脚本旁的 `review-batches`。其中包含源码快照，应留在本机。共享批次由 Hooks 的参与列表决定，与 Codex Last turn 的范围可能不同。Git 子模块和特殊编码未完整验证，暂存区内容不会作为独立审批对象。
+Pending 批次确认其他参与会话已结束后，可在 IDEA 批次列表强制收尾。新版批次强制收尾只使用已经记录的本回合改动，后台生成审查结果。旧版共享批次使用当前仓库状态固定结束树。批次存在脚本旁的 `review-batches`。其中包含源码快照，应留在本机。共享批次由 Hooks 的参与列表决定，与 Codex Last turn 的范围可能不同。Git 子模块和特殊编码未完整验证，暂存区内容不会作为独立审批对象。
 
 大量文件通过 NUL 分隔的标准输入导出，避免 Windows 命令行长度限制。Finish 会先保存 `pending-finish.json` 固定结束树，导出失败后的重试复用这份结束内容。旧版失败批次没有保存结束树时，首次修复重试只能使用原基线与重试时的工作区内容。
 

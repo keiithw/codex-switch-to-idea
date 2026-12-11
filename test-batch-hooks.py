@@ -74,6 +74,12 @@ with tempfile.TemporaryDirectory(prefix='codex-hooks-test-') as temporary:
     assert read_result.returncode == 0, read_result.stderr
     assert state()['active'] == []
     event('Stop', 'reader-chat', 'r1')
+    # An unselected Shell command at the workspace parent must not open every child repository.
+    event('PreToolUse', 'unselected', 't0')
+    assert state()['active'] == []
+    for session in ('chat-a', 'chat-b', 'chat-c'):
+        subprocess.run([sys.executable, str(runtime / 'codex-batch-hooks.py'),
+                        '--select-repositories', session, *(str(repo) for repo in repos)], check=True)
     # Two hook processes arrive at once. Both must join the same repository batches.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         list(pool.map(lambda sid: event('PreToolUse', sid, 't1'), ('chat-a', 'chat-b')))

@@ -122,7 +122,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 batches.clear();
                 batches.addAll(visible);
                 batchList.setListData(batches.stream()
-                        .map(batch -> batch.getFileName() + (completed(batch) ? "" : " [review pending]"))
+                        .map(ReviewBatchAction::batchLabel)
                         .toArray(String[]::new));
                 int index = batches.indexOf(previous);
                 if (!batches.isEmpty()) batchList.setSelectedIndex(Math.max(0, index));
@@ -198,10 +198,11 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     try {
                         Baseline baseline = new Gson().fromJson(
                                 Files.readString(batch.resolve("baseline.json")), Baseline.class);
+                        String scope = "turn".equals(baseline.Mode())
+                                ? "Finalize the changes already captured for this turn? Unfinished writes will be marked as conflicts."
+                                : "Finalize this shared batch using the repository's current files? Its participants will be detached.";
                         int answer = Messages.showYesNoDialog(project,
-                                "Force-finish this batch and include the repository's current files?\n\n"
-                                        + baseline.Repository()
-                                        + "\n\nAny sessions still writing to this batch will be detached.",
+                                scope + "\n\n" + baseline.Repository(),
                                 "Force Finish Pending Review", Messages.getWarningIcon());
                         if (answer != Messages.YES) return;
                         forceFinish.setEnabled(false);
@@ -269,9 +270,16 @@ public final class ReviewBatchAction extends DumbAwareAction {
                         Manifest manifest = gson.fromJson(Files.readString(batch.resolve("review.json")), Manifest.class);
                         revision.setText(baseline.Repository() + "  |  " + manifest.EndBranch() + "  |  " + manifest.EndHead());
                         revision.setToolTipText(revision.getText());
+                        if (manifest.Conflicts() != null && !manifest.Conflicts().isEmpty()) {
+                            // Keep uncertain paths visible without offering review or revert for them.
+                            revision.setText(revision.getText() + "  |  Conflicts: " + manifest.Conflicts().size());
+                            revision.setToolTipText(String.join(", ", manifest.Conflicts()));
+                        }
                         setOKActionEnabled(!manifest.Files().isEmpty());
                         if (manifest.Files().isEmpty()) {
-                            preview.showRequest(new MessageDiffRequest("No files changed."));
+                            preview.showRequest(new MessageDiffRequest(manifest.Conflicts() == null
+                                    || manifest.Conflicts().isEmpty() ? "No files changed."
+                                    : "Write ownership could not be confirmed: " + String.join(", ", manifest.Conflicts())));
                         } else {
                             showFiles(fileTree, manifest.Files());
                         }
@@ -322,6 +330,21 @@ public final class ReviewBatchAction extends DumbAwareAction {
         return Files.isRegularFile(batch.resolve("review.json"), LinkOption.NOFOLLOW_LINKS);
     }
 
+    /** Show the repository recorded by the snapshot, including for pending and legacy batches. */
+    private static String batchLabel(Path batch) {
+        String repository = "Repository unavailable";
+        try {
+            Baseline baseline = new Gson().fromJson(
+                    Files.readString(batch.resolve("baseline.json")), Baseline.class);
+            if (baseline != null && baseline.Repository() != null && !baseline.Repository().isBlank()) {
+                repository = baseline.Repository();
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Keep older entries selectable even if their baseline metadata cannot be read.
+        }
+        return batch.getFileName() + (completed(batch) ? "" : " [review pending]") + "  |  " + repository;
+    }
+
     /** Provides the Python executable chosen by the companion-script installer. */
     private record HookSettings(String python) {}
 
@@ -353,11 +376,18 @@ public final class ReviewBatchAction extends DumbAwareAction {
                             && Files.isRegularFile(batch.resolve("baseline.json"))
                             && !Files.exists(batch.resolve("no-changes.json"))
                             && !Files.exists(batch.resolve("branch-conflict.json"))))
-                    .sorted(Comparator.comparingLong((Path batch) -> Math.max(
-                            batch.resolve("review.json").toFile().lastModified(),
-                            batch.resolve("baseline.json").toFile().lastModified())).reversed())
+                    .sorted(Comparator.comparingLong(ReviewBatchAction::batchActivityTime).reversed())
                     .toList();
         }
+    }
+
+    /** Order pending batches by their latest live preview so active work stays visible. */
+    private static long batchActivityTime(Path batch) {
+        long baseline = batch.resolve("baseline.json").toFile().lastModified();
+        long finished = batch.resolve("review.json").toFile().lastModified();
+        if (finished != 0) return Math.max(baseline, finished);
+        Path notice = batch.getParent().resolveSibling("live-review").resolve(batch.getFileName() + ".json");
+        return Math.max(baseline, notice.toFile().lastModified());
     }
 
     private static int archiveHistory(Project project, Path root) throws IOException {
@@ -626,16 +656,21 @@ public final class ReviewBatchAction extends DumbAwareAction {
         }
     }
 
-    /** Binds a batch to the repository containing the live files. */
-    private record Baseline(String Repository) {}
+    /**
+     * Identifies the repository and the snapshot format used by the companion scripts.
+     * @param Repository absolute repository path
+     * @param Mode turn for isolated batches, absent for legacy shared batches
+     */
+    private record Baseline(String Repository, String Mode) {}
 
     /**
      * Lists exported paths and the Git revision captured when the batch ended.
      * @param Files relative paths included in the batch
+     * @param Conflicts paths with uncertain write ownership, absent in older batches
      * @param EndBranch branch name, or HEAD for a detached checkout
      * @param EndHead exact commit at the snapshot endpoint
      */
-    private record Manifest(List<String> Files, String EndBranch, String EndHead) {}
+    private record Manifest(List<String> Files, List<String> Conflicts, String EndBranch, String EndHead) {}
 
     /** Holds the before and after text and the last expected live document contents. */
     private static final class FileChange {
