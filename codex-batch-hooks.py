@@ -87,6 +87,10 @@ def connect(home):
             PRIMARY KEY(batch, tool)
         );
         CREATE INDEX IF NOT EXISTS turn_tools_repo ON turn_tools(repo);
+        CREATE TABLE IF NOT EXISTS write_reservations (
+            repo TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL, tool TEXT NOT NULL,
+            paths TEXT NOT NULL, started REAL NOT NULL, PRIMARY KEY(repo, session, turn, tool)
+        );
         CREATE TABLE IF NOT EXISTS turn_files (
             batch TEXT NOT NULL, path TEXT NOT NULL, before_text TEXT,
             after_text TEXT, conflict INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(batch, path)
@@ -217,9 +221,56 @@ def write_repositories(payload, db):
     return [root] if root else []
 
 
+def reserve_tool(db, payload, wait_seconds=8):
+    """Give overlapping writers a bounded opportunity to complete capture in order."""
+    tool = payload.get('tool_use_id')
+    if not tool:
+        return True
+    session, turn = payload['session_id'], payload['turn_id']
+    roots = write_repositories(payload, db)
+    if not roots:
+        return True
+    arguments = payload.get('tool_input') or {}
+    arguments = {'command': arguments} if isinstance(arguments, str) else arguments
+    cwd = Path(arguments.get('workdir') or payload['cwd'])
+    declared = edit_paths(arguments) if payload['tool_name'] in ('apply_patch', 'Edit', 'Write') else []
+    targets = {os.path.normcase(os.path.realpath(cwd / name.strip())) for name in declared}
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        # Reserve all involved worktrees together so different repo orders cannot deadlock.
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            clock = time.time()
+            db.execute('DELETE FROM write_reservations WHERE started<?', (clock - 600,))
+            blocked = []
+            for root in roots:
+                peers = db.execute('''SELECT paths FROM write_reservations
+                                      WHERE repo=? AND NOT (session=? AND turn=?)''', (root, session, turn))
+                for row in peers:
+                    paths = json.loads(row['paths'])
+                    if not targets or not paths or not targets.isdisjoint(paths):
+                        blocked.append(root)
+                        break
+            if not blocked or time.monotonic() >= deadline:
+                # Interdependent or long commands can continue with conservative conflict capture.
+                db.executemany('INSERT OR REPLACE INTO write_reservations VALUES(?,?,?,?,?,?)',
+                               ((root, session, turn, tool, json.dumps(sorted(targets)), clock) for root in roots))
+                for root in blocked:
+                    audit(db, 'write-reservation-timeout', root, session=session, turn=turn, detail=tool)
+                return not blocked
+        time.sleep(min(0.15, max(0, deadline - time.monotonic())))
+
+
+def release_tool(db, payload):
+    """Allow the next writer after the current tool's snapshot has been captured."""
+    with db:
+        db.execute('DELETE FROM write_reservations WHERE session=? AND turn=? AND tool=?',
+                   (payload['session_id'], payload['turn_id'], payload.get('tool_use_id')))
+
+
 def snapshot(home, settings, action, repo, batch):
     directory = home / 'review-batches' / batch
-    if action == 'Export' and ((directory / 'review.json').exists() or (directory / 'no-changes.json').exists()):
+    if action == 'Export' and ((directory / 'review.json').is_file() or (directory / 'no-changes.json').is_file()):
         return
     command = [settings['powershell'], '-NoProfile', '-NonInteractive', '-File',
                str(home / 'Review-CodexBatch.ps1'), action, repo, batch]
@@ -345,20 +396,34 @@ def pin_finish_jobs(db, home, settings, repo):
             db.execute('UPDATE finish_jobs SET pinned=1, error=NULL WHERE batch=?', (batch,))
 
 
-def drain_finish_jobs(home, settings, db):
-    """Publish queued reviews from pinned trees without holding the session database write lock."""
+def drain_finish_jobs(home, settings, db, retry=None):
+    """Publish queued reviews or retry one pinned batch under the same worker lock."""
     with finish_lock(home / 'hook-finish-worker.sqlite'):
-        # Pin all available repositories before spending time exporting any one review.
-        repos = db.execute('SELECT DISTINCT repo FROM finish_jobs WHERE pinned=0').fetchall()
-        for row in repos:
-            repo = row['repo']
-            with repository_finish_lock(home, repo), db:
-                try:
-                    pin_finish_jobs(db, home, settings, repo)
-                except EndSnapshotPending:
-                    # Persist the failure so an unrelated repository can still finish.
-                    pass
-        for job in db.execute('SELECT * FROM finish_jobs WHERE pinned=1 ORDER BY rowid').fetchall():
+        if retry is None:
+            # Pin all available repositories before spending time exporting any one review.
+            repos = db.execute('SELECT DISTINCT repo FROM finish_jobs WHERE pinned=0').fetchall()
+            for row in repos:
+                repo = row['repo']
+                with repository_finish_lock(home, repo), db:
+                    try:
+                        pin_finish_jobs(db, home, settings, repo)
+                    except EndSnapshotPending:
+                        # Persist the failure so an unrelated repository can still finish.
+                        pass
+            jobs = db.execute('SELECT * FROM finish_jobs WHERE pinned=1 ORDER BY rowid').fetchall()
+        else:
+            # Recheck eligibility after acquiring the worker lock. An automatic retry may already have completed.
+            repo, batch = retry
+            folder = home / 'review-batches' / batch
+            job = db.execute('SELECT * FROM finish_jobs WHERE repo=? AND batch=?', retry).fetchone()
+            if not job and any((folder / name).is_file() for name in ('review.json', 'no-changes.json')):
+                baseline = json.loads((folder / 'baseline.json').read_text(encoding='utf-8-sig'))
+                if os.path.normcase(os.path.realpath(baseline['Repository'])) == repo:
+                    return
+            if not job or not job['pinned'] or not job['error']:
+                raise RuntimeError('The selected batch has no failed export with a saved snapshot.')
+            jobs = [job]
+        for job in jobs:
             repo, batch = job['repo'], job['batch']
             folder = home / 'review-batches' / batch
             try:
@@ -370,13 +435,16 @@ def drain_finish_jobs(home, settings, db):
                 else:
                     snapshot(home, settings, 'Export', repo, batch)
                 manifest = folder / 'review.json'
-                if manifest.exists() and not any(json.loads(manifest.read_text(encoding='utf-8-sig')).get(key)
+                if manifest.is_file() and not any(json.loads(manifest.read_text(encoding='utf-8-sig')).get(key)
                                                  for key in ('Files', 'Conflicts')):
                     manifest.replace(folder / 'no-changes.json')
             except Exception as error:
                 with db:
                     db.execute('UPDATE finish_jobs SET error=? WHERE batch=?', (str(error), batch))
                     audit(db, 'finish-failed', repo, batch, detail=str(error))
+                # The explicit retry returns the latest failure to IDEA while keeping the queued snapshot.
+                if retry is not None:
+                    raise RuntimeError(f'Export failed: {error}') from error
             else:
                 with db:
                     audit(db, 'finished', repo, batch, detail=str(len(participants)))
@@ -388,11 +456,15 @@ def queue_turn_finish(db, row, reason):
     """Queue a turn's captured data, marking any interrupted tool window as uncertain."""
     batch = row['batch']
     for window in db.execute('SELECT * FROM turn_tools WHERE batch=?', (batch,)).fetchall():
+        if window['shell']:
+            # Shell candidates include pre-existing dirty files. An unpaired window
+            # cannot attribute those paths or invalidate changes captured by paired tools.
+            mark_turn_conflict(db, batch, '(unfinished shell write)')
+            audit(db, 'unpaired-shell', row['repo'], batch, row['session'], row['turn'], window['tool'])
+            continue
         state = json.loads(window['before_state'])
         for relative in state['files']:
             mark_turn_conflict(db, batch, relative)
-        if window['shell']:
-            mark_turn_conflict(db, batch, '(unfinished shell write)')
     participant = dict(row) | {'exited': now(), 'reason': reason}
     db.execute('INSERT INTO finish_jobs(batch,repo,participants,pinned) VALUES(?,?,?,1)',
                (batch, row['repo'], json.dumps([participant])))
@@ -421,13 +493,14 @@ def begin(db, home, settings, payload):
                     pin_finish_jobs(db, home, settings, repo)
             except EndSnapshotPending:
                 raise
+            # Sample the repository without blocking session metadata writes in other worktrees.
+            state = capture_tool_before(repo, payload)
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute('SELECT 1 FROM closed_turns WHERE session=? AND turn=?', (session, turn)).fetchone():
                     continue
                 row = db.execute('SELECT * FROM turn_batches WHERE repo=? AND session=? AND turn=?',
                                  (repo, session, turn)).fetchone()
-                state = capture_tool_before(repo, payload)
                 if row and not scope_matches(home, row):
                     queue_turn_finish(db, row, 'BranchChanged')
                     row = None
@@ -460,6 +533,8 @@ def end(db, payload):
         scope = 'session=?' + (' AND turn=?' if turn else '')
         for row in db.execute('SELECT * FROM turn_batches WHERE ' + scope, args).fetchall():
             queue_turn_finish(db, row, payload['hook_event_name'])
+        # End events also release tools that never sent a matching write-after event.
+        db.execute('DELETE FROM write_reservations WHERE ' + scope, args)
         members = db.execute('SELECT * FROM members WHERE ' + clause, args).fetchall()
         for member in members:
             db.execute('INSERT OR IGNORE INTO closed_turns(session,turn) VALUES(?,?)', (session, member['turn']))
@@ -481,10 +556,10 @@ def end(db, payload):
     return bool(db.execute('SELECT 1 FROM finish_jobs LIMIT 1').fetchone())
 
 
-def preview_git(repo, *args):
+def preview_git(repo, *args, stdin=None):
     """Read Git's machine-readable output without refreshing or locking the index."""
     return subprocess.run(['git', '--no-optional-locks', '-C', str(repo), *args],
-                          capture_output=True, timeout=15, check=False,
+                          input=stdin, capture_output=True, timeout=15, check=False,
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
 
 
@@ -510,11 +585,64 @@ def committed_preview_text(repo, revision, relative):
     if int(size.stdout) > 512 * 1024:
         return [False, '', False]
     blob = preview_git(repo, 'cat-file', 'blob', ref)
+    return decode_preview_blob(blob.stdout, blob.returncode == 0)
+
+
+def decode_preview_blob(content, available=True):
+    """Apply the same UTF-8 and newline rules to single and batched reads."""
     try:
-        text = blob.stdout.decode('utf-8')
+        text = content.decode('utf-8')
     except UnicodeError:
         return [False, '', False]
-    return [not blob.returncode and chr(0) not in text, text.replace('\r\n', '\n').replace('\r', '\n'), True]
+    return [available and chr(0) not in text, text.replace('\r\n', '\n').replace('\r', '\n'), True]
+
+
+def committed_preview_texts(repo, revision, paths):
+    """Resolve committed baselines in batches and bound each blob response."""
+    paths = sorted(paths)
+    if not paths:
+        return {}
+    if not revision:
+        return {path: [True, '', False] for path in paths}
+    # NUL framing preserves spaces and newlines in Git paths. Older Git uses the existing reader.
+    refs = [os.fsencode(revision + ':' + path) for path in paths]
+    metadata = preview_git(repo, 'cat-file', '--batch-check', '-Z', stdin=b'\0'.join(refs) + b'\0')
+    if metadata.returncode:
+        return {path: committed_preview_text(repo, revision, path) for path in paths}
+    headers = metadata.stdout.rstrip(b'\0').split(b'\0')
+    if len(headers) != len(paths):
+        raise ValueError('Incomplete Git baseline metadata')
+    result, blobs = {}, {}
+    for path, ref, header in zip(paths, refs, headers):
+        if header == ref + b' missing':
+            result[path] = [True, '', False]
+            continue
+        oid, kind, size_field = header.split()
+        size = int(size_field)
+        if kind != b'blob' or size > 512 * 1024:
+            result[path] = [False, '', False]
+            continue
+        blobs.setdefault((oid, size), []).append(path)
+
+    # Share identical blobs and read at most 32 MiB of raw contents per subprocess.
+    objects = list(blobs)
+    for start in range(0, len(objects), 64):
+        chunk = objects[start:start + 64]
+        content = preview_git(repo, 'cat-file', '--batch', '-Z',
+                              stdin=b'\0'.join(oid for oid, _ in chunk) + b'\0')
+        content.check_returncode()
+        cursor = 0
+        for oid, size in chunk:
+            separator = content.stdout.index(b'\0', cursor)
+            end = separator + 1 + size
+            expected = [oid, b'blob', str(size).encode('ascii')]
+            if content.stdout[cursor:separator].split() != expected or content.stdout[end:end + 1] != b'\0':
+                raise ValueError('Invalid Git baseline blob response')
+            text = decode_preview_blob(content.stdout[separator + 1:end])
+            for path in blobs[oid, size]:
+                result[path] = text
+            cursor = end + 1
+    return result
 
 
 def capture_tool_before(repo, payload):
@@ -560,84 +688,130 @@ def register_tool(db, repo, batch, payload, state):
                    (json.dumps(recorded), peer['batch'], peer['tool']))
     db.execute('INSERT INTO turn_tools VALUES(?,?,?,?,?,?)',
                (batch, tool, repo, shell, json.dumps(state), json.dumps(overlaps)))
+    if shell:
+        audit(db, 'shell-pre', repo, batch, payload['session_id'], payload['turn_id'], tool)
 
 
-def mark_turn_conflict(db, batch, relative):
-    """Persist an unresolved path without publishing it as an actionable change."""
-    db.execute('''INSERT INTO turn_files(batch,path,conflict) VALUES(?,?,1)
-                  ON CONFLICT(batch,path) DO UPDATE SET conflict=1''', (batch, relative))
+def mark_turn_conflict(db, batch, relative, before=None, after=None):
+    """Retain observed text for read-only review when write ownership is uncertain."""
+    db.execute('''INSERT INTO turn_files(batch,path,before_text,after_text,conflict) VALUES(?,?,?,?,1)
+                  ON CONFLICT(batch,path) DO UPDATE SET conflict=1,
+                    before_text=COALESCE(turn_files.before_text,excluded.before_text),
+                    after_text=COALESCE(excluded.after_text,turn_files.after_text)''',
+               (batch, relative, json.dumps(before) if before is not None else None,
+                json.dumps(after) if after is not None else None))
+
+
+def capture_tool_after(repo, state, shell):
+    """Read immutable baselines and current text before opening the session write transaction."""
+    candidates = set(state['files'])
+    if shell:
+        candidates.update(shell_preview_paths(repo))
+    targets = {}
+    for relative in sorted(candidates):
+        target = (repo / relative).resolve()
+        if target.is_relative_to(repo) and not excluded_review_path(target):
+            targets[relative] = target
+
+    # Read immutable HEAD content only for paths without a captured working-tree baseline.
+    baselines = committed_preview_texts(repo, state['revision'], targets.keys() - state['files'].keys())
+    baselines.update(state['files'])
+    changes = []
+    for relative, target in targets.items():
+        previous = baselines[relative]
+        current = preview_text(target)
+        if previous != current:
+            changes.append((relative, previous, current))
+    return changes
 
 
 def tool_preview(home, db, payload, before=False):
-    """Accumulate only paired writes from this tool and publish its safe live changes."""
+    """Accumulate paired writes and publish their observations in repository order."""
     tool = payload.get('tool_use_id')
     if not tool:
         return False
+    windows = db.execute('''SELECT w.* FROM turn_tools w JOIN turn_batches b ON b.batch=w.batch
+                            WHERE b.session=? AND b.turn=? AND w.tool=?''',
+                         (payload['session_id'], payload['turn_id'], tool)).fetchall()
     with db:
-        db.execute('BEGIN IMMEDIATE')
-        windows = db.execute('''SELECT w.* FROM turn_tools w JOIN turn_batches b ON b.batch=w.batch
-                                WHERE b.session=? AND b.turn=? AND w.tool=?''',
-                             (payload['session_id'], payload['turn_id'], tool)).fetchall()
-        for window in windows:
-            repo, batch = Path(window['repo']).resolve(), window['batch']
+        if not windows and payload.get('tool_name') in ('Bash', 'exec_command'):
+            # Record mismatched IDs only when this turn actually has an open Shell window.
+            unmatched = db.execute('''SELECT DISTINCT w.repo,w.batch FROM turn_tools w
+                                      JOIN turn_batches b ON b.batch=w.batch
+                                      WHERE b.session=? AND b.turn=? AND w.shell=1''',
+                                   (payload['session_id'], payload['turn_id'])).fetchall()
+            for window in unmatched:
+                audit(db, 'shell-post-unmatched', window['repo'], window['batch'],
+                      payload['session_id'], payload['turn_id'], tool)
+    for window in windows:
+        repo, batch = Path(window['repo']).resolve(), window['batch']
+        # Keep pre/post boundaries ordered within a worktree while allowing other repos to proceed.
+        with repository_finish_lock(home, window['repo']):
             state = json.loads(window['before_state'])
-            overlaps = json.loads(window['overlaps'])
-            candidates = set(state['files'])
-            if window['shell']:
-                candidates.update(shell_preview_paths(repo))
-            changes = []
-            for relative in sorted(candidates):
-                target = (repo / relative).resolve()
-                if not target.is_relative_to(repo) or excluded_review_path(target):
+            observed = capture_tool_after(repo, state, window['shell'])
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                active = db.execute('SELECT overlaps FROM turn_tools WHERE batch=? AND tool=?',
+                                    (batch, tool)).fetchone()
+                # Stop or a duplicate post event may already have closed this tool while I/O ran.
+                if not active:
                     continue
-                previous = state['files'].get(relative)
-                if previous is None:
-                    previous = committed_preview_text(repo, state['revision'], relative)
-                current = preview_text(target)
-                if previous == current:
-                    continue
-                # Unsupported content, overlapping writes, and gaps between this turn's edits
-                # cannot be assigned safely to the current turn.
-                saved = db.execute('SELECT * FROM turn_files WHERE batch=? AND path=?',
-                                   (batch, relative)).fetchone()
-                if (not previous[0] or not current[0]
-                        or any(paths is None or relative.casefold() in {p.casefold() for p in paths} for paths in overlaps)
-                        or (saved and (saved['conflict'] or json.loads(saved['after_text']) != previous))):
-                    mark_turn_conflict(db, batch, relative)
-                    continue
-                db.execute('''INSERT INTO turn_files(batch,path,before_text,after_text) VALUES(?,?,?,?)
-                              ON CONFLICT(batch,path) DO UPDATE SET after_text=excluded.after_text''',
-                           (batch, relative, json.dumps(previous), json.dumps(current)))
-                changes.append({'path': relative, 'before': previous[1], 'after': current[1],
-                                'hadBefore': previous[2], 'hasAfter': current[2]})
+                overlaps = json.loads(active['overlaps'])
+                unknown_writer = None in overlaps
+                overlapping_paths = {path.casefold() for paths in overlaps if paths is not None for path in paths}
+                changes = []
+                for relative, previous, current in observed:
+                    # Unsupported content and uncertain ownership cannot drive an automatic rollback.
+                    if not previous[0] or not current[0]:
+                        mark_turn_conflict(db, batch, relative)
+                        continue
+                    saved = db.execute('SELECT * FROM turn_files WHERE batch=? AND path=?',
+                                       (batch, relative)).fetchone()
+                    conflicted = bool(unknown_writer or relative.casefold() in overlapping_paths
+                                      or (saved and (saved['conflict'] or json.loads(saved['after_text']) != previous)))
+                    if conflicted:
+                        mark_turn_conflict(db, batch, relative, previous, current)
+                    else:
+                        db.execute('''INSERT INTO turn_files(batch,path,before_text,after_text) VALUES(?,?,?,?)
+                                      ON CONFLICT(batch,path) DO UPDATE SET after_text=excluded.after_text''',
+                                   (batch, relative, json.dumps(previous), json.dumps(current)))
+                    changes.append({'path': relative, 'before': previous[1], 'after': current[1],
+                                    'hadBefore': previous[2], 'hasAfter': current[2], 'conflicted': conflicted})
+                db.execute('DELETE FROM turn_tools WHERE batch=? AND tool=?', (batch, tool))
+                if window['shell']:
+                    audit(db, 'shell-post', window['repo'], batch, payload['session_id'], payload['turn_id'], tool)
+            # The captured review is durable even if the disposable live notice cannot be written.
             if changes:
                 notices = home / 'live-review'
                 notices.mkdir(exist_ok=True)
                 atomic_preview_json(notices / (batch + '.json'),
                                     {'batch': batch, 'repository': str(repo), 'files': changes})
-            db.execute('DELETE FROM turn_tools WHERE batch=? AND tool=?', (batch, tool))
     return False
 
 
 def export_turn(db, folder, batch, baseline):
     """Build IDEA snapshots from recorded text, without reading the current checkout."""
-    files, conflicts = [], []
+    files, conflicts, conflict_files = [], [], []
     for row in db.execute('SELECT * FROM turn_files WHERE batch=? ORDER BY path', (batch,)):
         relative = row['path']
         if row['conflict']:
             conflicts.append(relative)
+        # Keep conflict observations apart so older plugins still exclude them from rollback.
+        if row['before_text'] is None or row['after_text'] is None:
             continue
         before, after = json.loads(row['before_text']), json.loads(row['after_text'])
         if before == after:
             continue
         for side, captured in (('before', before), ('after', after)):
             if captured[2]:
-                path = folder / side / relative
+                directory = 'conflict-' + side if row['conflict'] else side
+                path = folder / directory / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(captured[1].encode('utf-8'))
-        files.append(relative)
+        (conflict_files if row['conflict'] else files).append(relative)
     atomic_preview_json(folder / 'review.json', {
-        'Files': files, 'Conflicts': conflicts, 'Head': baseline['Head'], 'Branch': baseline['Branch'],
+        'Files': files, 'Conflicts': conflicts, 'ConflictFiles': conflict_files,
+        'Head': baseline['Head'], 'Branch': baseline['Branch'],
         'EndHead': baseline['Head'], 'EndBranch': baseline['Branch'],
     })
 
@@ -653,10 +827,9 @@ def drain_previews(home):
             state = job['before']
             changes = []
             # Compare the captured text only. Clean files use the immutable pre-tool Git revision.
+            baselines = committed_preview_texts(repo, state['revision'], job['after'].keys() - state['files'].keys())
             for relative, current in job['after'].items():
-                previous = state['files'].get(relative)
-                if previous is None:
-                    previous = committed_preview_text(repo, state['revision'], relative)
+                previous = state['files'][relative] if relative in state['files'] else baselines[relative]
                 if previous != current and previous[0] and current[0]:
                     changes.append({'path': relative, 'before': previous[1], 'after': current[1],
                                     'hadBefore': previous[2], 'hasAfter': current[2]})
@@ -836,7 +1009,7 @@ def validate(payload):
         raise ValueError('Missing session_id')
     if event != 'SessionEnd' and (not isinstance(payload.get('turn_id'), str) or not payload['turn_id']):
         raise ValueError('Missing turn_id')
-    if event in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse') and not isinstance(payload.get('cwd'), str):
+    if event in ('UserPromptSubmit', 'PreToolUse') and not isinstance(payload.get('cwd'), str):
         raise ValueError('Missing cwd')
     # Subagents inherit their parent session. Their lifecycle must not close the parent's batch.
     return not payload.get('agent_id')
@@ -874,6 +1047,8 @@ def main():
     parser.add_argument('--drain', action='store_true')
     parser.add_argument('--drain-previews', action='store_true')
     parser.add_argument('--force-finish', nargs=2, metavar=('REPOSITORY', 'BATCH'))
+    parser.add_argument('--retry-export', nargs=2, metavar=('REPOSITORY', 'BATCH'),
+                        help='Retry one failed export using its saved snapshot.')
     parser.add_argument('--select-repositories', nargs='+', metavar='SESSION_OR_REPOSITORY',
                         help='Set Shell review scope for a session ID. Supply only the ID to clear it.')
     args = parser.parse_args()
@@ -895,6 +1070,15 @@ def main():
         settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
         repo, batch = args.force_finish
         force_finish_batch(home, settings, os.path.normcase(os.path.realpath(repo)), batch)
+        return
+    if args.retry_export:
+        # A batch is a direct child of the local snapshot directory.
+        repo, batch = args.retry_export
+        if batch in ('', '.', '..') or Path(batch).name != batch or Path(batch).drive:
+            parser.error('Invalid batch name.')
+        settings = json.loads((home / 'hook-settings.json').read_text(encoding='utf-8-sig'))
+        with closing(connect(home)) as db:
+            drain_finish_jobs(home, settings, db, retry=(os.path.normcase(os.path.realpath(repo)), batch))
         return
     if args.status:
         with connect(home) as db:
@@ -934,8 +1118,8 @@ def run_hook(home, args, sample):
             'PreToolUse captures/joins the baseline before file edits or potentially mutating shell commands. '
             'Do not manually Start/Finish the same repository when its shared hook batch is active.'}}))
         return
-    # Bypass settings, SQLite and repository discovery on both sides of a recognized read.
-    if payload['hook_event_name'] in ('PreToolUse', 'PostToolUse') and payload.get('tool_name') in ('Bash', 'exec_command'):
+    # Classify Shell commands only before execution. Post events must use the stored tool ID.
+    if payload['hook_event_name'] == 'PreToolUse' and payload.get('tool_name') in ('Bash', 'exec_command'):
         arguments = payload.get('tool_input') or {}
         if isinstance(arguments, str):
             arguments = {'command': arguments}
@@ -959,21 +1143,30 @@ def run_hook(home, args, sample):
         return
     with connect(home) as db:
         if payload['hook_event_name'] == 'PostToolUse':
-            if tool_preview(home, db, payload, before=False):
-                launch_worker(home, '--drain-previews')
+            try:
+                if tool_preview(home, db, payload, before=False):
+                    launch_worker(home, '--drain-previews')
+            finally:
+                release_tool(db, payload)
             print('{}')
             return
         drain_end_requests(home, db)
         if payload['hook_event_name'] == 'PreToolUse':
             try:
+                reserve_tool(db, payload)
                 joined, failures = begin(db, home, settings, payload)
             except EndSnapshotPending as error:
+                release_tool(db, payload)
                 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                     'permissionDecision': 'deny', 'permissionDecisionReason': str(error)}}))
                 return
+            except BaseException:
+                release_tool(db, payload)
+                raise
             if db.execute('SELECT 1 FROM finish_jobs LIMIT 1').fetchone():
                 launch_worker(home, '--drain')
             if failures:
+                release_tool(db, payload)
                 print(json.dumps({'systemMessage': 'Batch hook recording failed: ' + '; '.join(failures)}))
                 return
             if joined:

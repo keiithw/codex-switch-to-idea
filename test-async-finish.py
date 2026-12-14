@@ -27,15 +27,6 @@ with tempfile.TemporaryDirectory(prefix='codex-async-finish-', ignore_cleanup_er
     runtime = root / 'runtime'
     runtime.mkdir()
     shutil.copyfile(source / 'codex-batch-hooks.py', runtime / 'codex-batch-hooks.py')
-    script = (source / 'Review-CodexBatch.ps1').read_text(encoding='utf-8-sig')
-    gate = """$ErrorActionPreference = 'Stop'
-if ($Action -eq 'Export' -and !(Test-Path (Join-Path $PSScriptRoot 'export-release'))) {
-    New-Item -ItemType File -Path (Join-Path $PSScriptRoot 'export-entered') -Force | Out-Null
-    while (!(Test-Path (Join-Path $PSScriptRoot 'export-release'))) { Start-Sleep -Milliseconds 50 }
-}
-"""
-    (runtime / 'Review-CodexBatch.ps1').write_text(
-        script.replace("$ErrorActionPreference = 'Stop'", gate, 1), encoding='utf-8')
     (runtime / 'hook-settings.json').write_text(json.dumps({'powershell': shutil.which('pwsh')}), encoding='utf-8')
 
     def git(*args):
@@ -49,56 +40,42 @@ if ($Action -eq 'Export' -and !(Test-Path (Join-Path $PSScriptRoot 'export-relea
 
     def event(event_name, session):
         response = hook(payload={'hook_event_name': event_name, 'session_id': session, 'turn_id': 'turn',
-                                 'cwd': str(repo), 'tool_name': 'Bash', 'tool_input': {'command': 'git add .'}})
+                                 'cwd': str(repo), 'tool_name': 'Write', 'tool_use_id': session,
+                                 'tool_input': {'path': 'probe.txt'}})
         assert 'systemMessage' not in response, response
+
+    def edit(session, text):
+        event('PreToolUse', session)
+        rows = hook('--status')['turnBatches']
+        batch, = [row['batch'] for row in rows if row['session'] == session]
+        probe.write_text(text, encoding='utf-8')
+        event('PostToolUse', session)
+        return runtime / 'review-batches' / batch
 
     git('init', '-q')
     probe = repo / 'probe.txt'
     probe.write_text('original\n', encoding='utf-8')
     git('add', '.')
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'baseline')
-    event('PreToolUse', 'first')
-    old = runtime / 'review-batches' / hook('--status')['active'][0]['batch']
-    probe.write_text('first change\n', encoding='utf-8')
-
-    try:
-        started = time.perf_counter()
-        event('Stop', 'first')
-        stop_ms = (time.perf_counter() - started) * 1000
-        assert not (old / 'review.json').exists(), 'Stop waited for the old batch to finish exporting'
-        wait_for((runtime / 'export-entered').exists, 'The background worker did not enter Export')
-        event('PreToolUse', 'second')
-        new = runtime / 'review-batches' / hook('--status')['active'][0]['batch']
-        assert new != old and not (old / 'review.json').exists(), 'Second writer waited for Export'
-        probe.write_text('second change\n', encoding='utf-8')
-    finally:
-        (runtime / 'export-release').touch()
-    wait_for((old / 'review.json').is_file, 'The old review did not finish')
-    assert (old / 'after' / 'probe.txt').read_text() == 'first change\n'
-    event('Stop', 'second')
-    wait_for((new / 'review.json').is_file, 'The new review did not finish')
-    assert (new / 'before' / 'probe.txt').read_text() == 'first change\n'
-    assert (new / 'after' / 'probe.txt').read_text() == 'second change\n'
-    event('PreToolUse', 'third')
-    third = runtime / 'review-batches' / hook('--status')['active'][0]['batch']
-    probe.write_text('third change\n', encoding='utf-8')
-
-    # Delay the worker before pinning. The next writer must pin the old tree itself.
+    old = edit('first', 'first change\n')
+    # Hold the export worker while Stop queues the first review and a second turn records its edit.
     worker_lock = sqlite3.connect(runtime / 'hook-finish-worker.sqlite', timeout=30)
     try:
         worker_lock.execute('BEGIN IMMEDIATE')
-        event('Stop', 'third')
-        assert not (third / 'pending-finish.json').exists()
-        event('PreToolUse', 'fourth')
-        fourth = runtime / 'review-batches' / hook('--status')['active'][0]['batch']
-        assert fourth != third and (third / 'pending-finish.json').is_file()
-        probe.write_text('fourth change\n', encoding='utf-8')
+        started = time.perf_counter()
+        event('Stop', 'first')
+        stop_ms = (time.perf_counter() - started) * 1000
+        assert any(job['batch'] == old.name and job['pinned'] for job in hook('--status')['pending'])
+        new = edit('second', 'second change\n')
+        assert new != old and not (old / 'review.json').exists()
+        event('Stop', 'second')
+        assert {job['batch'] for job in hook('--status')['pending']} == {old.name, new.name}
     finally:
         worker_lock.close()
-    wait_for((third / 'review.json').is_file, 'The third review did not finish')
-    assert (third / 'after' / 'probe.txt').read_text() == 'third change\n'
-    event('Stop', 'fourth')
+    wait_for((old / 'review.json').is_file, 'The old review did not finish')
+    assert (old / 'after' / 'probe.txt').read_text() == 'first change\n'
+    wait_for((new / 'review.json').is_file, 'The new review did not finish')
+    assert (new / 'before' / 'probe.txt').read_text() == 'first change\n'
+    assert (new / 'after' / 'probe.txt').read_text() == 'second change\n'
     wait_for(lambda: not hook('--status')['pending'], 'The last worker did not drain')
-    assert (fourth / 'before' / 'probe.txt').read_text() == 'third change\n'
-    assert (fourth / 'after' / 'probe.txt').read_text() == 'fourth change\n'
-    print(f'PASS: Stop returned in {stop_ms:.0f} ms during blocked export. Both pin orders isolate consecutive batches.')
+    print(f'PASS: Stop returned in {stop_ms:.0f} ms while export was blocked. Consecutive turns kept separate snapshots.')

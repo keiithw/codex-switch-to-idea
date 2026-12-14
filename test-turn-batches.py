@@ -82,4 +82,26 @@ with tempfile.TemporaryDirectory() as temporary:
         hook.drain_finish_jobs(home, settings, db)
         assert all(manifest(batch)["Conflicts"] == ["race.txt"] and not manifest(batch)["Files"]
                    for batch in (aid, bid))
+        # Conflicting edits stay inspectable without being classified as owned changes.
+        for batch, text in ((aid, "first writer\n"), (bid, "second writer\n")):
+            folder = home / "review-batches" / batch
+            assert manifest(batch)["ConflictFiles"] == ["race.txt"]
+            assert (folder / "conflict-before" / "race.txt").read_text() == "original\n"
+            assert (folder / "conflict-after" / "race.txt").read_text() == text
+        preview = json.loads((home / "live-review" / (aid + ".json")).read_text(encoding="utf-8"))
+        assert preview["files"][0]["conflicted"] is True
+        assert preview["files"][0]["after"] == "first writer\n"
+
+        # Real hook admission waits only for a competing writer, and recovers on Stop.
+        first = dict(session_id="queue-a", turn_id="turn", tool_use_id="queue-1",
+                     tool_name="apply_patch", cwd=str(repo), tool_input={"path": "one.txt"})
+        disjoint = dict(first, session_id="queue-b", tool_use_id="queue-2", tool_input={"path": "two.txt"})
+        shell = dict(first, session_id="queue-c", tool_use_id="queue-3",
+                     tool_name="exec_command", tool_input={"command": "python write.py"})
+        assert hook.reserve_tool(db, first, wait_seconds=0)
+        assert hook.reserve_tool(db, disjoint, wait_seconds=0)
+        assert not hook.reserve_tool(db, shell, wait_seconds=0)
+        for session in ("queue-a", "queue-b", "queue-c"):
+            stop(session)
+        assert hook.reserve_tool(db, dict(shell, session_id="queue-d"), wait_seconds=0)
     print("PASS: legacy boundary, independent turns, async export, overlapping file conflict, force finish")

@@ -1,7 +1,11 @@
 package codex.batchreview;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonParser;
 import com.intellij.diff.DiffContentFactory;
+import com.intellij.diff.DiffManager;
+import com.intellij.diff.DiffRequestFactory;
+import com.intellij.diff.merge.MergeResult;
 import com.intellij.diff.impl.DiffRequestProcessor;
 import com.intellij.diff.requests.DiffRequest;
 import com.intellij.diff.util.DiffUserDataKeysEx;
@@ -15,6 +19,10 @@ import com.intellij.diff.requests.SimpleDiffRequest;
 import com.intellij.diff.util.DiffUserDataKeys;
 import com.intellij.diff.comparison.ComparisonManager;
 import com.intellij.diff.comparison.ComparisonPolicy;
+import com.intellij.diff.comparison.DiffTooBigException;
+import com.intellij.diff.fragments.LineFragment;
+import com.intellij.diff.tools.util.text.LineOffsets;
+import com.intellij.diff.tools.util.text.LineOffsetsUtil;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.command.WriteCommandAction;
 import com.intellij.openapi.editor.*;
@@ -46,6 +54,7 @@ import com.intellij.ui.JBColor;
 import java.awt.*;
 import java.awt.event.MouseEvent;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.*;
@@ -103,45 +112,116 @@ public final class ReviewBatchAction extends DumbAwareAction {
     }
 
     private static Path chooseBatch(Project project, Path root, Path runtime) {
-        var batches = new ArrayList<Path>();
-        var batchList = new JBList<String>();
-        var pending = new JToggleButton("Show pending");
+        var batchList = new JBList<BatchEntry>();
+        var pending = new JToggleButton("Show pending", true);
         var forceFinish = new JButton("Force finish selected...");
+        var retry = new JButton("Retry export");
         var clearHistory = new JButton("Clear history...");
-        Runnable updateForceFinishButton = () -> {
-            int selected = batchList.getSelectedIndex();
-            forceFinish.setEnabled(pending.isSelected() && selected >= 0 && !completed(batches.get(selected)));
-        };
-        Runnable refreshBatches = () -> {
-            // Preserve the selected batch when changing the filter, if it is still visible.
-            int selected = batchList.getSelectedIndex();
-            Path previous = selected < 0 ? null : batches.get(selected);
-            try {
-                List<Path> visible = listBatches(root, pending.isSelected());
-                batchList.clearSelection();
-                batches.clear();
-                batches.addAll(visible);
-                batchList.setListData(batches.stream()
-                        .map(ReviewBatchAction::batchLabel)
-                        .toArray(String[]::new));
-                int index = batches.indexOf(previous);
-                if (!batches.isEmpty()) batchList.setSelectedIndex(Math.max(0, index));
-                updateForceFinishButton.run();
-            } catch (IOException failure) {
-                Messages.showErrorDialog(project, failure.getMessage(), "Codex Batch Review");
-            }
-        };
         var fileTree = new Tree(new DefaultMutableTreeNode());
         batchList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         fileTree.setRootVisible(false);
         fileTree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
         var revision = new JBLabel();
         var dialog = new DialogWrapper(project) {
+            /** The displayed rows, retained so unchanged refreshes leave the selection and diff intact. */
+            private List<BatchEntry> displayed = List.of();
+            /** A status query is in flight and owns the next refresh. */
+            private boolean refreshing;
+            /** The batch whose force-finish or retry is in flight. */
+            private Path busyBatch;
+            /** Stops applying background results after the chooser has closed. */
+            private boolean closed;
+
             {
                 setTitle("Codex Batch Review");
                 setOKButtonText("Open Inline Review");
                 init();
-                refreshBatches.run();
+                refreshBatches();
+                // Poll while the chooser is open so completion and failures appear without reopening it.
+                var refresh = new javax.swing.Timer(3000, event -> refreshBatches());
+                refresh.start();
+                Disposer.register(getDisposable(), () -> {
+                    closed = true;
+                    refresh.stop();
+                });
+            }
+
+            private void refreshBatches() {
+                if (refreshing || closed) return;
+                refreshing = true;
+                boolean includePending = pending.isSelected();
+                CompletableFuture.supplyAsync(() -> readBatchEntries(root, runtime, includePending))
+                        .whenComplete((entries, failure) -> SwingUtilities.invokeLater(() -> {
+                            refreshing = false;
+                            if (closed) return;
+                            if (includePending != pending.isSelected()) {
+                                refreshBatches();
+                                return;
+                            }
+                            if (failure != null) {
+                                if (displayed.isEmpty()) revision.setText("Unable to read the batch list.");
+                                return;
+                            }
+                            showBatchEntries(entries);
+                        }));
+            }
+
+            private void showBatchEntries(List<BatchEntry> entries) {
+                if (displayed.equals(entries)) return;
+                // Preserve the chosen batch and file if another row's status changes.
+                BatchEntry previous = batchList.getSelectedValue();
+                Object selectedFile = fileTree.getLastSelectedPathComponent() instanceof DefaultMutableTreeNode node
+                        ? node.getUserObject() : null;
+                displayed = entries;
+                batchList.setListData(entries.toArray(BatchEntry[]::new));
+                int index = -1;
+                for (int i = 0; i < entries.size(); i++) {
+                    if (previous != null && entries.get(i).path().equals(previous.path())) {
+                        index = i;
+                        break;
+                    }
+                }
+                batchList.clearSelection();
+                if (entries.isEmpty()) return;
+                batchList.setSelectedIndex(Math.max(0, index));
+                if (index >= 0 && selectedFile instanceof ChangedFile file) {
+                    var fileNodes = ((DefaultMutableTreeNode) fileTree.getModel().getRoot()).depthFirstEnumeration();
+                    while (fileNodes.hasMoreElements()) {
+                        var node = (DefaultMutableTreeNode) fileNodes.nextElement();
+                        if (file.equals(node.getUserObject())) {
+                            selectFile(fileTree, new TreePath(node.getPath()));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            private void updateBatchButtons() {
+                BatchEntry entry = batchList.getSelectedValue();
+                boolean available = busyBatch == null && entry != null;
+                forceFinish.setEnabled(available && entry.stage() == BatchStage.RECORDING);
+                retry.setEnabled(available && entry.stage() == BatchStage.EXPORT_FAILED);
+            }
+
+            private void runBatchCommand(BatchEntry entry, String command) {
+                if (busyBatch != null) return;
+                // The worker lock serializes the operation with automatic export. Keep IDEA responsive while it runs.
+                busyBatch = entry.path();
+                updateBatchButtons();
+                setErrorText(command.equals("--retry-export") ? "Retrying export..." : "Queuing review...");
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        runHookCommand(runtime, command, entry.repository(), entry.path().getFileName().toString());
+                    } catch (IOException failure) {
+                        throw new java.util.concurrent.CompletionException(failure);
+                    }
+                }).whenComplete((ignored, failure) -> SwingUtilities.invokeLater(() -> {
+                    if (closed) return;
+                    busyBatch = null;
+                    setErrorText(failure == null ? null : failure.getMessage());
+                    refreshBatches();
+                    updateBatchButtons();
+                }));
             }
 
             @Override
@@ -188,13 +268,18 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 };
                 updateFileButtons.run();
                 pending.addActionListener(event -> {
-                    pending.setText(pending.isSelected() ? "Hide pending" : "Show pending");
-                    refreshBatches.run();
+                    refreshBatches();
+                });
+                retry.addActionListener(event -> {
+                    BatchEntry entry = batchList.getSelectedValue();
+                    if (entry != null && entry.stage() == BatchStage.EXPORT_FAILED) {
+                        runBatchCommand(entry, "--retry-export");
+                    }
                 });
                 forceFinish.addActionListener(event -> {
-                    int selected = batchList.getSelectedIndex();
-                    if (selected < 0 || completed(batches.get(selected))) return;
-                    Path batch = batches.get(selected);
+                    BatchEntry entry = batchList.getSelectedValue();
+                    if (entry == null || entry.stage() != BatchStage.RECORDING) return;
+                    Path batch = entry.path();
                     try {
                         Baseline baseline = new Gson().fromJson(
                                 Files.readString(batch.resolve("baseline.json")), Baseline.class);
@@ -205,19 +290,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                                 scope + "\n\n" + baseline.Repository(),
                                 "Force Finish Pending Review", Messages.getWarningIcon());
                         if (answer != Messages.YES) return;
-                        forceFinish.setEnabled(false);
-                        CompletableFuture.runAsync(() -> {
-                            String failure = forceFinishBatch(runtime, batch, baseline.Repository());
-                            SwingUtilities.invokeLater(() -> {
-                                if (failure == null) {
-                                    Messages.showInfoMessage(project, "The review is being prepared in the background.",
-                                            "Codex Batch Review");
-                                } else {
-                                    Messages.showErrorDialog(project, failure, "Codex Batch Review");
-                                }
-                                refreshBatches.run();
-                            });
-                        });
+                        runBatchCommand(entry, "--force-finish");
                     } catch (IOException | RuntimeException failure) {
                         Messages.showErrorDialog(project, failure.getMessage(), "Codex Batch Review");
                     }
@@ -232,16 +305,18 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     } catch (IOException failure) {
                         Messages.showErrorDialog(project, failure.getMessage(), "Clear Review History");
                     } finally {
-                        refreshBatches.run();
+                        refreshBatches();
                     }
                 });
                 fileTree.addTreeSelectionListener(event -> {
                     updateFileButtons.run();
                     if (!(fileTree.getLastSelectedPathComponent() instanceof DefaultMutableTreeNode node)
                             || !(node.getUserObject() instanceof ChangedFile file)) return;
-                    Path batch = batches.get(batchList.getSelectedIndex());
+                    BatchEntry entry = batchList.getSelectedValue();
+                    if (entry == null) return;
+                    Path batch = entry.path();
                     try {
-                        preview.showRequest(previewFile(project, batch, file.path()));
+                        preview.showRequest(previewFile(project, batch, file));
                     } catch (IOException | RuntimeException failure) {
                         preview.showRequest(new MessageDiffRequest("Cannot preview this file: " + failure.getMessage()));
                     }
@@ -254,15 +329,20 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     revision.setText("");
                     revision.setToolTipText(null);
                     setOKActionEnabled(false);
-                    int selected = batchList.getSelectedIndex();
-                    if (selected < 0) {
-                        forceFinish.setEnabled(false);
+                    BatchEntry entry = batchList.getSelectedValue();
+                    updateBatchButtons();
+                    if (entry == null) {
                         preview.showRequest(new MessageDiffRequest("No batch selected."));
                         return;
                     }
-                    Path batch = batches.get(selected);
-                    forceFinish.setEnabled(pending.isSelected() && !completed(batch));
-                    preview.showRequest(new MessageDiffRequest("Review pending."));
+                    Path batch = entry.path();
+                    revision.setText(entry.repository() + "  |  " + entry.stage().label);
+                    revision.setToolTipText(revision.getText());
+                    // Pending batches show the stage and the latest failure in the existing preview pane.
+                    if (entry.stage() != BatchStage.READY) {
+                        preview.showRequest(new MessageDiffRequest(entry.detail()));
+                        return;
+                    }
                     try {
                         if (!Files.isRegularFile(batch.resolve("review.json"))) return;
                         Gson gson = new Gson();
@@ -275,13 +355,14 @@ public final class ReviewBatchAction extends DumbAwareAction {
                             revision.setText(revision.getText() + "  |  Conflicts: " + manifest.Conflicts().size());
                             revision.setToolTipText(String.join(", ", manifest.Conflicts()));
                         }
-                        setOKActionEnabled(!manifest.Files().isEmpty());
-                        if (manifest.Files().isEmpty()) {
+                        List<ChangedFile> files = manifest.reviewableFiles();
+                        setOKActionEnabled(!files.isEmpty());
+                        if (files.isEmpty()) {
                             preview.showRequest(new MessageDiffRequest(manifest.Conflicts() == null
                                     || manifest.Conflicts().isEmpty() ? "No files changed."
                                     : "Write ownership could not be confirmed: " + String.join(", ", manifest.Conflicts())));
                         } else {
-                            showFiles(fileTree, manifest.Files());
+                            showFiles(fileTree, files);
                         }
                     } catch (IOException | RuntimeException failure) {
                         preview.showRequest(new MessageDiffRequest("Cannot read this batch: " + failure.getMessage()));
@@ -293,6 +374,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 var batchActions = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
                 batchActions.add(pending);
                 batchActions.add(forceFinish);
+                batchActions.add(retry);
                 batchActions.add(clearHistory);
                 var batchPanel = new JPanel(new BorderLayout());
                 batchPanel.add(batchActions, BorderLayout.NORTH);
@@ -306,6 +388,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 filePanel.add(new JBScrollPane(fileTree), BorderLayout.CENTER);
                 left.setSecondComponent(filePanel);
                 setOKActionEnabled(false);
+                updateBatchButtons();
                 preview.showRequest(new MessageDiffRequest("No batch selected."));
                 var split = new JBSplitter(false, 0.32f);
                 split.setFirstComponent(left);
@@ -322,60 +405,195 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 return batchList;
             }
         };
-        return dialog.showAndGet() && batchList.getSelectedIndex() >= 0
-                ? batches.get(batchList.getSelectedIndex()) : null;
+        return dialog.showAndGet() && batchList.getSelectedValue() != null
+                ? batchList.getSelectedValue().path() : null;
     }
 
     private static boolean completed(Path batch) {
         return Files.isRegularFile(batch.resolve("review.json"), LinkOption.NOFOLLOW_LINKS);
     }
 
-    /** Show the repository recorded by the snapshot, including for pending and legacy batches. */
-    private static String batchLabel(Path batch) {
-        String repository = "Repository unavailable";
+    /** Stages surfaced by the chooser, including the snapshot boundary before export. */
+    private enum BatchStage {
+        /** Codex still owns the open batch. */
+        RECORDING("Recording"),
+        /** The legacy snapshot still needs to be saved. */
+        SAVING("Saving end snapshot"),
+        /** A legacy snapshot failed before the export was ready. */
+        SNAPSHOT_FAILED("End snapshot failed"),
+        /** The saved snapshot is queued or being exported. */
+        EXPORTING("Waiting for export"),
+        /** Export failed with a saved snapshot available for retry. */
+        EXPORT_FAILED("Export failed"),
+        /** The review manifest is available. */
+        READY("Ready to review"),
+        /** Export completed without reviewable changes. */
+        NO_CHANGES("No changes"),
+        /** The original branch boundary is unavailable. */
+        SCOPE_CHANGED("Branch or HEAD changed"),
+        /** Only the baseline is available, or the hook could not be queried. */
+        UNKNOWN("Status unavailable");
+
+        /** Text displayed beside the batch in the list and in the selection header. */
+        private final String label;
+
+        BatchStage(String label) {
+            this.label = label;
+        }
+    }
+
+    /**
+     * One chooser row with enough information to act without parsing a label.
+     * @param path local batch directory
+     * @param repository repository path recorded by the hook or baseline
+     * @param stage latest known recording or export stage
+     * @param detail display text or the latest failure, shown in the preview pane
+     */
+    private record BatchEntry(Path path, String repository, BatchStage stage, String detail) {
+        @Override public String toString() {
+            return path.getFileName() + " [" + stage.label + "]  |  " + repository;
+        }
+    }
+
+    /**
+     * A recording batch or a queued job returned by the companion's status command.
+     * @param batch identifier of the snapshot directory
+     * @param repo repository recorded in the hook database
+     * @param phase recording state used by older shared batches
+     * @param pinned whether the export can reuse an already saved snapshot
+     * @param error latest snapshot or export failure
+     */
+    private record HookBatch(String batch, String repo, String phase, int pinned, String error) {}
+
+    /**
+     * Lifecycle data from the installed hook.
+     * @param active batches using the legacy shared recorder
+     * @param turnBatches batches still recording in the current per-turn recorder
+     * @param pending jobs waiting for snapshot capture or export
+     */
+    private record HookBatchStatus(List<HookBatch> active, List<HookBatch> turnBatches, List<HookBatch> pending) {}
+
+    private static List<BatchEntry> readBatchEntries(Path root, Path runtime, boolean includePending) {
+        Map<String, HookBatch> recording = new HashMap<>();
+        Map<String, HookBatch> pending = new HashMap<>();
+        String unavailable = "The hook no longer reports this batch.";
+        Gson gson = new Gson();
+        if (includePending) {
+            // Prefer the durable queue to filesystem guesses and preserve existing completed reviews when it is unavailable.
+            try {
+                HookBatchStatus status = gson.fromJson(runHookCommand(runtime, "--status"), HookBatchStatus.class);
+                if (status.active() != null) status.active().forEach(row -> recording.put(row.batch(), row));
+                if (status.turnBatches() != null) status.turnBatches().forEach(row -> recording.put(row.batch(), row));
+                if (status.pending() != null) status.pending().forEach(row -> pending.put(row.batch(), row));
+            } catch (IOException | RuntimeException failure) {
+                unavailable = "Cannot read hook status. " + failure.getMessage();
+            }
+        }
+        // Read the on-disk markers and list in the same background task as the hook query.
         try {
-            Baseline baseline = new Gson().fromJson(
-                    Files.readString(batch.resolve("baseline.json")), Baseline.class);
+            var entries = new ArrayList<BatchEntry>();
+            for (Path path : listBatches(root, includePending)) {
+                String batch = path.getFileName().toString();
+                entries.add(batchEntry(path, recording.get(batch), pending.get(batch), unavailable, gson));
+            }
+            return entries;
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    private static BatchEntry batchEntry(Path path, HookBatch recording, HookBatch pending,
+                                         String unavailable, Gson gson) {
+        // Queued failures take precedence over partial files from an incomplete export.
+        if (pending != null && pending.error() != null && !pending.error().isBlank()) {
+            BatchStage stage = pending.pinned() == 1 ? BatchStage.EXPORT_FAILED : BatchStage.SNAPSHOT_FAILED;
+            return new BatchEntry(path, pending.repo(), stage, pending.error());
+        }
+        if (completed(path)) return new BatchEntry(path, recordedRepository(path, gson), BatchStage.READY, "");
+        if (Files.isRegularFile(path.resolve("branch-conflict.json"))) {
+            return new BatchEntry(path, recordedRepository(path, gson), BatchStage.SCOPE_CHANGED,
+                    "The original branch or HEAD could not be verified.");
+        }
+        if (Files.isRegularFile(path.resolve("no-changes.json"))) {
+            return new BatchEntry(path, recordedRepository(path, gson), BatchStage.NO_CHANGES,
+                    "The batch finished without changes to review.");
+        }
+        if (pending != null) {
+            return pending.pinned() == 1
+                    ? new BatchEntry(path, pending.repo(), BatchStage.EXPORTING, "The saved snapshot is queued for export.")
+                    : new BatchEntry(path, pending.repo(), BatchStage.SAVING, "Waiting for the end snapshot to be saved.");
+        }
+        if (recording != null) {
+            if ("finish-failed".equals(recording.phase())) {
+                return new BatchEntry(path, recording.repo(), BatchStage.SNAPSHOT_FAILED,
+                        recording.error() == null ? "The end snapshot could not be saved." : recording.error());
+            }
+            if ("finishing".equals(recording.phase())) {
+                return new BatchEntry(path, recording.repo(), BatchStage.SAVING, "Waiting for the end snapshot to be saved.");
+            }
+            return new BatchEntry(path, recording.repo(), BatchStage.RECORDING,
+                    "Codex is still recording this batch. The review is prepared when the turn ends.");
+        }
+        return new BatchEntry(path, recordedRepository(path, gson), BatchStage.UNKNOWN, unavailable);
+    }
+
+    private static String recordedRepository(Path batch, Gson gson) {
+        // Keep older entries selectable even if their baseline metadata cannot be read.
+        try {
+            Baseline baseline = gson.fromJson(Files.readString(batch.resolve("baseline.json")), Baseline.class);
             if (baseline != null && baseline.Repository() != null && !baseline.Repository().isBlank()) {
-                repository = baseline.Repository();
+                return baseline.Repository();
             }
         } catch (IOException | RuntimeException ignored) {
-            // Keep older entries selectable even if their baseline metadata cannot be read.
         }
-        return batch.getFileName() + (completed(batch) ? "" : " [review pending]") + "  |  " + repository;
+        return "Repository unavailable";
     }
 
     /** Provides the Python executable chosen by the companion-script installer. */
     private record HookSettings(String python) {}
 
-    private static String forceFinishBatch(Path runtime, Path batch, String repository) {
+    private static String runHookCommand(Path runtime, String... arguments) throws IOException {
+        // Pass the repository and batch as individual arguments and preserve Unicode errors from the hook.
+        HookSettings settings = new Gson().fromJson(
+                Files.readString(runtime.resolve("hook-settings.json")), HookSettings.class);
+        if (settings == null || settings.python() == null || settings.python().isBlank()) {
+            throw new IOException("Update the companion scripts with Install.ps1.");
+        }
+        var command = new ArrayList<>(List.of(settings.python(), "-X", "utf8",
+                runtime.resolve("codex-batch-hooks.py").toString()));
+        Collections.addAll(command, arguments);
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
         try {
-            HookSettings settings = new Gson().fromJson(
-                    Files.readString(runtime.resolve("hook-settings.json")), HookSettings.class);
-            if (settings == null || settings.python() == null || settings.python().isBlank()) {
-                return "Update the companion scripts with Install.ps1 before force-finishing a batch.";
+            String output;
+            try (var stream = process.getInputStream()) {
+                output = new String(stream.readAllBytes(), StandardCharsets.UTF_8).strip();
             }
-            Process process = new ProcessBuilder(settings.python(),
-                    runtime.resolve("codex-batch-hooks.py").toString(),
-                    "--force-finish", repository, batch.getFileName().toString())
-                    .redirectErrorStream(true).start();
-            byte[] output = process.getInputStream().readAllBytes();
             int exitCode = process.waitFor();
-            if (exitCode == 0) return null;
-            return new String(output, java.nio.charset.StandardCharsets.UTF_8);
-        } catch (Exception failure) {
-            return "Could not force-finish the selected batch: " + failure.getMessage();
+            if (exitCode != 0) {
+                // Hook failures are JSON, while argument errors and older versions may return plain text.
+                try {
+                    var message = JsonParser.parseString(output).getAsJsonObject().get("systemMessage");
+                    if (message != null) output = message.getAsString();
+                } catch (RuntimeException ignored) {
+                    // Keep the original diagnostic available when the output is not structured.
+                }
+                throw new IOException(output.isBlank() ? "Hook exited with code " + exitCode : output);
+            }
+            return output;
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for the Codex hook.", failure);
+        } finally {
+            if (process.isAlive()) process.destroy();
         }
     }
 
     private static List<Path> listBatches(Path root, boolean includePending) throws IOException {
-        // Read completed reviews first and include eligible pending baselines only on request.
+        // Include baselines with unfinished or diagnostic states when the chooser requests them.
         try (Stream<Path> entries = Files.list(root)) {
             return entries.filter(batch -> Files.isDirectory(batch, LinkOption.NOFOLLOW_LINKS))
                     .filter(batch -> completed(batch) || (includePending
-                            && Files.isRegularFile(batch.resolve("baseline.json"))
-                            && !Files.exists(batch.resolve("no-changes.json"))
-                            && !Files.exists(batch.resolve("branch-conflict.json"))))
+                            && Files.isRegularFile(batch.resolve("baseline.json"))))
                     .sorted(Comparator.comparingLong(ReviewBatchAction::batchActivityTime).reversed())
                     .toList();
         }
@@ -444,20 +662,28 @@ public final class ReviewBatchAction extends DumbAwareAction {
         return moved;
     }
 
-    /** Keeps the snapshot-relative path while showing only the filename in the tree. */
-    private record ChangedFile(String path) {
+    /**
+     * A visible snapshot entry. Conflict snapshots contain observations with uncertain ownership.
+     * @param path path relative to the reviewed repository
+     * @param conflicted whether this entry uses the read-only conflict snapshots
+     */
+    private record ChangedFile(String path, boolean conflicted) {
         @Override public String toString() {
-            return Path.of(path).getFileName().toString();
+            return Path.of(path).getFileName() + (conflicted ? " (Conflict)" : "");
+        }
+
+        String directory(String side) {
+            return conflicted ? "conflict-" + side : side;
         }
     }
 
-    private static void showFiles(Tree tree, List<String> files) {
+    private static void showFiles(Tree tree, List<ChangedFile> files) {
         // Build folder nodes in manifest order and keep file paths for loading the snapshots.
         var root = new DefaultMutableTreeNode();
         Map<Path, DefaultMutableTreeNode> folders = new HashMap<>();
-        for (String file : files) {
+        for (ChangedFile file : files) {
             var parent = root;
-            Path path = Path.of(file);
+            Path path = Path.of(file.path());
             for (int i = 0; i < path.getNameCount() - 1; i++) {
                 Path folder = path.subpath(0, i + 1);
                 var node = folders.get(folder);
@@ -468,7 +694,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 }
                 parent = node;
             }
-            parent.add(new DefaultMutableTreeNode(new ChangedFile(file), false));
+            parent.add(new DefaultMutableTreeNode(file, false));
         }
         // Compress directory chains with no branching. File leaves retain the original relative paths.
         for (int i = 0; i < root.getChildCount(); i++) {
@@ -510,19 +736,21 @@ public final class ReviewBatchAction extends DumbAwareAction {
         tree.scrollPathToVisible(path);
     }
 
-    private static SimpleDiffRequest previewFile(Project project, Path batch, String relative) throws IOException {
+    private static SimpleDiffRequest previewFile(Project project, Path batch, ChangedFile file) throws IOException {
         // Resolve only exported paths and leave missing sides empty for added/deleted files.
+        String relative = file.path();
         Path path = Path.of(relative).normalize();
         if (path.isAbsolute() || path.startsWith("..")) throw new IOException("Invalid file path: " + relative);
         var factory = DiffContentFactory.getInstance();
         var type = FileTypeManager.getInstance().getFileTypeByFileName(path.getFileName().toString());
-        Path before = batch.resolve("before").resolve(path);
-        Path after = batch.resolve("after").resolve(path);
+        Path before = batch.resolve(file.directory("before")).resolve(path);
+        Path after = batch.resolve(file.directory("after")).resolve(path);
         if (!isTextCandidate(before) || !isTextCandidate(after)) throw new IOException("File exceeds preview size limit.");
         var request = new SimpleDiffRequest(relative,
                 Files.exists(before) ? factory.createFromBytes(project, Files.readAllBytes(before), type, relative) : factory.createEmpty(),
                 Files.exists(after) ? factory.createFromBytes(project, Files.readAllBytes(after), type, relative) : factory.createEmpty(),
-                "Before snapshot", "After snapshot");
+                file.conflicted() ? "Observed before" : "Before snapshot",
+                file.conflicted() ? "Observed after (mixed changes possible)" : "After snapshot");
         request.putUserData(DiffUserDataKeys.FORCE_READ_ONLY, true);
         return request;
     }
@@ -538,18 +766,20 @@ public final class ReviewBatchAction extends DumbAwareAction {
         List<Hunk> hunks = new ArrayList<>();
 
         // Only map paths contained within the selected repository and snapshot directories.
-        for (String relative : manifest.Files()) {
+        for (ChangedFile change : manifest.reviewableFiles()) {
+            String relative = change.path();
             Path path = Path.of(relative).normalize();
             if (path.isAbsolute() || path.startsWith("..")) throw new IOException("Invalid file path: " + relative);
-            Path beforePath = batch.resolve("before").resolve(path);
-            Path afterPath = batch.resolve("after").resolve(path);
+            Path beforePath = batch.resolve(change.directory("before")).resolve(path);
+            Path afterPath = batch.resolve(change.directory("after")).resolve(path);
+            if (change.conflicted() && !Files.exists(beforePath) && !Files.exists(afterPath)) continue;
             if (!isTextCandidate(beforePath) || !isTextCandidate(afterPath)) continue;
             String before = readText(beforePath);
             String after = readText(afterPath);
             if (before == null || after == null) continue;
             boolean bothSides = Files.isRegularFile(beforePath) && Files.isRegularFile(afterPath);
             FileChange file = new FileChange(repository, repository.resolve(path), before, after, bothSides,
-                    Files.isRegularFile(afterPath), manifest.EndBranch(), manifest.EndHead());
+                    Files.isRegularFile(afterPath), manifest.EndBranch(), manifest.EndHead(), change.conflicted());
 
             // Keep whole-file additions and deletions visible alongside ordinary edit hunks.
             if (!bothSides) {
@@ -576,8 +806,17 @@ public final class ReviewBatchAction extends DumbAwareAction {
         next.show();
     }
 
-    /** Text captured immediately before and after one supported patch operation. */
-    record PreviewFile(String path, String before, String after, boolean hadBefore, boolean hasAfter) {}
+    /**
+     * Text captured immediately before and after one supported tool invocation.
+     * @param path repository-relative path
+     * @param before text observed before the tool ran
+     * @param after text observed after the tool ran
+     * @param hadBefore whether the file existed before the tool ran
+     * @param hasAfter whether the file exists after the tool ran
+     * @param conflicted whether the observed changes may include another writer
+     */
+    record PreviewFile(String path, String before, String after, boolean hadBefore, boolean hasAfter,
+                       boolean conflicted) {}
 
     /** Displays the changed range as a read-only review while the shared batch is recording. */
     static void openPreview(Project project, Path batch, Path repository, List<PreviewFile> files) throws Exception {
@@ -588,7 +827,8 @@ public final class ReviewBatchAction extends DumbAwareAction {
             String before = change.before();
             String after = change.after();
             boolean bothSides = change.hadBefore() && change.hasAfter();
-            FileChange file = new FileChange(repository, target, before, after, bothSides, change.hasAfter(), null, null);
+            FileChange file = new FileChange(repository, target, before, after, bothSides, change.hasAfter(),
+                    null, null, change.conflicted());
             // Use the same line comparison as the completed review for normal text edits.
             if (!bothSides) {
                 hunks.add(new Hunk(file, 0, after.length(), before));
@@ -657,6 +897,92 @@ public final class ReviewBatchAction extends DumbAwareAction {
     }
 
     /**
+     * A changed range projected onto the current document.
+     * @param start first character of the still-matching text
+     * @param end exclusive end of the still-matching text
+     */
+    private record MappedRange(int start, int end) {}
+
+    private static MappedRange mapRange(List<LineFragment> changes, int start, int end) {
+        // Shift past edits before the hunk and reject only overlapping ranges or ambiguous insertions.
+        int delta = 0;
+        for (LineFragment change : changes) {
+            int left = change.getStartOffset1();
+            int right = change.getEndOffset1();
+            if (start == end && left == right && left == start) return null;
+            if (right <= start) {
+                delta += change.getEndOffset2() - change.getStartOffset2() - (right - left);
+            } else if (left < end) {
+                return null;
+            }
+        }
+        return new MappedRange(start + delta, end + delta);
+    }
+
+    private static MappedRange locateHunk(String expected, String current, int start, int end) {
+        if (expected.equals(current)) return new MappedRange(start, end);
+        try {
+            // Compare without ignoring whitespace, then verify the exact text at the mapped offsets.
+            var changes = ComparisonManager.getInstance().compareLines(expected, current,
+                    ComparisonPolicy.DEFAULT, new EmptyProgressIndicator());
+            MappedRange mapped = mapRange(changes, start, end);
+            return mapped != null && mapped.start() >= 0 && mapped.end() <= current.length()
+                    && current.regionMatches(mapped.start(), expected, start, end - start) ? mapped : null;
+        } catch (DiffTooBigException tooLarge) {
+            return null;
+        }
+    }
+
+    /**
+     * The conflicting section and its three versions. The surrounding live document stays outside the merge.
+     * @param currentRange character range to replace in the live document
+     * @param current live text in that range
+     * @param base text from the active review before applying the undo
+     * @param reversed review text after undoing only the selected change
+     */
+    private record MergeSlice(MappedRange currentRange, String current, String base, String reversed) {}
+
+    private static MergeSlice mergeSlice(List<LineFragment> changes, String expected, String current,
+                                         int start, int end, String removed) {
+        // Project just the selected hunk. A neighboring edit can share the IDE's larger diff fragment.
+        if (mapRange(changes, start, end) != null) return null;
+        LineOffsets expectedLines = LineOffsetsUtil.create(expected);
+        LineOffsets currentLines = LineOffsetsUtil.create(current);
+        boolean emptyHunk = start == end;
+        int currentStart = mergeBoundary(changes, expectedLines, currentLines, start, !emptyHunk);
+        int currentEnd = mergeBoundary(changes, expectedLines, currentLines, end, emptyHunk);
+        if (currentStart < 0 || currentEnd < currentStart || currentEnd > current.length()) return null;
+        return new MergeSlice(new MappedRange(currentStart, currentEnd), current.substring(currentStart, currentEnd),
+                expected.substring(start, end), removed);
+    }
+
+    private static int mergeBoundary(List<LineFragment> changes, LineOffsets expected, LineOffsets current,
+                                     int offset, boolean afterInsertion) {
+        // Follow shifts in unchanged text and resolve insertions at the selected boundary explicitly.
+        int delta = 0;
+        for (LineFragment change : changes) {
+            int left = change.getStartOffset1();
+            int right = change.getEndOffset1();
+            if (offset < left) break;
+            if (offset == left) {
+                return left == right && afterInsertion ? change.getEndOffset2() : change.getStartOffset2();
+            }
+            if (offset < right) {
+                // Split a same-length replacement at matching line boundaries. A partial insertion or
+                // deletion has no stable boundary, so leave the current document untouched.
+                int line = expected.getLineNumber(offset);
+                if (expected.getLineStart(line) != offset
+                        || change.getEndLine1() - change.getStartLine1() != change.getEndLine2() - change.getStartLine2()) {
+                    return -1;
+                }
+                return current.getLineStart(change.getStartLine2() + line - change.getStartLine1());
+            }
+            delta = change.getEndOffset2() - right;
+        }
+        return offset + delta;
+    }
+
+    /**
      * Identifies the repository and the snapshot format used by the companion scripts.
      * @param Repository absolute repository path
      * @param Mode turn for isolated batches, absent for legacy shared batches
@@ -667,10 +993,27 @@ public final class ReviewBatchAction extends DumbAwareAction {
      * Lists exported paths and the Git revision captured when the batch ended.
      * @param Files relative paths included in the batch
      * @param Conflicts paths with uncertain write ownership, absent in older batches
+     * @param ConflictFiles conflict paths whose observed text was exported, absent in older batches
      * @param EndBranch branch name, or HEAD for a detached checkout
      * @param EndHead exact commit at the snapshot endpoint
      */
-    private record Manifest(List<String> Files, List<String> Conflicts, String EndBranch, String EndHead) {}
+    private record Manifest(List<String> Files, List<String> Conflicts, List<String> ConflictFiles,
+                            String EndBranch, String EndHead) {
+        List<ChangedFile> reviewableFiles() {
+            // Keep the owned changes first and treat older manifests as having no conflict text.
+            List<ChangedFile> entries = new ArrayList<>();
+            Set<String> paths = new HashSet<>();
+            for (String path : Files) {
+                if (paths.add(path)) entries.add(new ChangedFile(path, false));
+            }
+            if (ConflictFiles != null) {
+                for (String path : ConflictFiles) {
+                    if (paths.add(path)) entries.add(new ChangedFile(path, true));
+                }
+            }
+            return entries;
+        }
+    }
 
     /** Holds the before and after text and the last expected live document contents. */
     private static final class FileChange {
@@ -685,11 +1028,13 @@ public final class ReviewBatchAction extends DumbAwareAction {
         final String endBranch;
         /** Exact HEAD at capture time; prevents applying decisions after a later checkout or reset. */
         final String endHead;
+        /** True when the snapshots are useful for reading but cannot establish write ownership. */
+        final boolean conflicted;
         String expected;
         LightVirtualFile snapshot;
 
         FileChange(Path repository, Path path, String before, String after, boolean bothSides, boolean hasAfter,
-                   String endBranch, String endHead) {
+                   String endBranch, String endHead, boolean conflicted) {
             this.repository = repository;
             this.endBranch = endBranch;
             this.endHead = endHead;
@@ -699,6 +1044,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
             this.expected = after;
             this.bothSides = bothSides;
             this.hasAfter = hasAfter;
+            this.conflicted = conflicted;
         }
     }
 
@@ -792,13 +1138,14 @@ public final class ReviewBatchAction extends DumbAwareAction {
             VirtualFile actual = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file.path);
             Document document = actual == null ? null : FileDocumentManager.getInstance().getDocument(actual);
             // Open the live file only if it belongs to this project and still matches the batch.
-            boolean live = file.bothSides && document != null
+            MappedRange range = !file.conflicted && file.bothSides && document != null
                     && (recordingBatch != null || matchesBatchRevision(file))
                     && ProjectFileIndex.getInstance(project).isInContent(actual)
-                    && document.getText().equals(file.expected);
+                    ? locateHunk(file.expected, document.getText(), hunk.start, hunk.end) : null;
+            boolean live = range != null;
             VirtualFile target = live ? actual : snapshot(file, actual);
-            int start = live ? hunk.start : hunk.snapshotStart;
-            int end = live ? hunk.end : hunk.snapshotEnd;
+            int start = live ? range.start() : hunk.snapshotStart;
+            int end = live ? range.end() : hunk.snapshotEnd;
             boolean deletedFile = !file.hasAfter;
             if (deletedFile) end = file.before.length();
             int highlightEnd = end;
@@ -851,10 +1198,12 @@ public final class ReviewBatchAction extends DumbAwareAction {
             long completed = hunks.stream().filter(change -> !"Pending".equals(change.status)).count();
             String label = (index + 1) + "/" + hunks.size() + "   " + hunk.status
                     + "   Completed " + completed + "/" + hunks.size()
-                    + (live ? "" : "   Read-only snapshot");
+                    + (hunk.file.conflicted ? "   Conflict: write ownership unconfirmed"
+                    : live ? "" : "   Snapshot");
             String removed = deletedFile ? "" : hunk.removed;
             boolean decisionsEnabled = recordingBatch == null;
-            if (!decisionsEnabled) label = (index + 1) + "/" + hunks.size() + "   Codex editing";
+            if (!decisionsEnabled) label = (index + 1) + "/" + hunks.size() + "   Codex editing"
+                    + (hunk.file.conflicted ? "   Conflict: write ownership unconfirmed" : "");
             var renderer = new ReviewBar(label, removed, hunk.status, decisionsEnabled);
             // Anchor below the final changed line, including wrapped or multi-line hunks.
             int lastLine = editor.getDocument().getLineNumber(Math.max(start, end - 1));
@@ -874,7 +1223,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     switch (button) {
                         case 0 -> navigate(-1);
                         case 1 -> { if ("Pending".equals(hunk.status)) hunk.status = "Reviewed"; afterDecision(); }
-                        case 2 -> revert(hunk, live);
+                        case 2 -> revert(hunk);
                         case 3 -> navigate(1);
                         default -> { }
                     }
@@ -972,13 +1321,20 @@ public final class ReviewBatchAction extends DumbAwareAction {
             }
         }
 
-        private void revert(Hunk hunk, boolean live) {
+        private void revert(Hunk hunk) {
             // Reversal reads VFS/project state before entering the write command.
             if (!com.intellij.openapi.application.ApplicationManager.getApplication().isReadAccessAllowed()) {
-                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(() -> revert(hunk, live), project.getDisposed());
+                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(() -> revert(hunk), project.getDisposed());
                 return;
             }
-            if (project.getUserData(ACTIVE_REVIEW) != this || hunks.get(index) != hunk || "Reverted".equals(hunk.status)) return;
+            if (project.getUserData(ACTIVE_REVIEW) != this || hunks.get(index) != hunk
+                    || "Reverted".equals(hunk.status) || "Resolved".equals(hunk.status)) return;
+            if (hunk.file.conflicted) {
+                // The observed text may include another writer, so only the review decision is offered.
+                Messages.showInfoMessage(project, "Write ownership is unconfirmed. Reverting this observation could overwrite another session's edits.",
+                        "Codex Batch Review");
+                return;
+            }
             if (!matchesBatchRevision(hunk.file)) {
                 Messages.showInfoMessage(project, "The branch or HEAD changed, or this batch has no verified revision. No code changed.",
                         "Codex Batch Review");
@@ -1010,19 +1366,77 @@ public final class ReviewBatchAction extends DumbAwareAction {
                 afterDecision();
                 return;
             }
-            if (!live || editor == null || !editor.getDocument().isWritable()
-                    || !editor.getDocument().getText().equals(hunk.file.expected)) {
-                Messages.showInfoMessage(project, "The live file does not match this batch. No code changed.",
-                        "Codex Batch Review");
+            // Resolve the current project document even when the displayed editor is a snapshot.
+            FileChange file = hunk.file;
+            VirtualFile actual = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file.path);
+            Document document = actual == null ? null : FileDocumentManager.getInstance().getDocument(actual);
+            if (document == null || !document.isWritable() || !ProjectFileIndex.getInstance(project).isInContent(actual)) {
+                Messages.showInfoMessage(project, "The project file is unavailable or read-only.", "Codex Batch Review");
                 return;
             }
-            // Reverse exactly this hunk and move later hunks by the resulting offset delta.
-            Document document = editor.getDocument();
+
+            String original = document.getText();
+            String reversed = file.expected.substring(0, hunk.start) + hunk.removed + file.expected.substring(hunk.end);
+            MappedRange range = locateHunk(file.expected, original, hunk.start, hunk.end);
+            if (range == null) {
+                openMerge(hunk, actual, document, original, reversed);
+                return;
+            }
+            if (writeDecision(hunk, actual, document, original,
+                    () -> document.replaceString(range.start(), range.end(), hunk.removed))) {
+                finishReversal(hunk, reversed, "Reverted");
+            }
+        }
+
+        private void openMerge(Hunk hunk, VirtualFile actual, Document document, String original, String reversed) {
+            try {
+                // Merge only the overlapping portion. Accepting either side cannot replace unrelated live lines.
+                var changes = ComparisonManager.getInstance().compareLines(hunk.file.expected, original,
+                        ComparisonPolicy.DEFAULT, new EmptyProgressIndicator());
+                MergeSlice slice = mergeSlice(changes, hunk.file.expected, original, hunk.start, hunk.end, hunk.removed);
+                if (slice == null) {
+                    Messages.showInfoMessage(project, "The changed lines could not be located safely in the current file.",
+                            "Codex Batch Review");
+                    return;
+                }
+                // Edit a detached document until the user confirms the merge result.
+                Document output = EditorFactory.getInstance().createDocument(slice.current());
+                var request = DiffRequestFactory.getInstance().createMergeRequest(project, actual.getFileType(),
+                        output, List.of(slice.current(), slice.base(), slice.reversed()), "Review " + actual.getName(),
+                        List.of("Current file", "Snapshot after change", "Undo selected change"), result -> {
+                            if (result == MergeResult.CANCEL) return;
+                            // Recheck the project document after the dialog, including changes made while it was open.
+                            String resolved = output.getText();
+                            if (writeDecision(hunk, actual, document, original,
+                                    () -> document.replaceString(slice.currentRange().start(), slice.currentRange().end(), resolved))) {
+                                finishReversal(hunk, reversed, "Resolved");
+                            }
+                        });
+                DiffManager.getInstance().showMerge(project, request);
+            } catch (com.intellij.diff.InvalidDiffRequestException | DiffTooBigException failure) {
+                Messages.showErrorDialog(project, failure.getMessage(), "Codex Batch Review");
+            }
+        }
+
+        private boolean writeDecision(Hunk hunk, VirtualFile actual, Document document, String original, Runnable write) {
+            // Validate the review, checkout and exact live content before committing the chosen result.
+            if (project.isDisposed() || project.getUserData(ACTIVE_REVIEW) != this || hunks.get(index) != hunk) return false;
+            if (actual.isValid() && document.isWritable() && matchesBatchRevision(hunk.file)
+                    && FileDocumentManager.getInstance().getDocument(actual) == document
+                    && ProjectFileIndex.getInstance(project).isInContent(actual) && document.getText().equals(original)) {
+                WriteCommandAction.runWriteCommandAction(project, write);
+                return true;
+            }
+            Messages.showInfoMessage(project, "The checkout or file changed during review. Reopen the review before applying this decision.",
+                    "Codex Batch Review");
+            return false;
+        }
+
+        private void finishReversal(Hunk hunk, String reversed, String status) {
+            // Keep offsets in the batch's version so the next operation can remap around other writers again.
             int oldEnd = hunk.end;
             int delta = hunk.removed.length() - (oldEnd - hunk.start);
-            WriteCommandAction.runWriteCommandAction(project,
-                    () -> document.replaceString(hunk.start, oldEnd, hunk.removed));
-            hunk.file.expected = document.getText();
+            hunk.file.expected = reversed;
             hunk.end += delta;
             for (Hunk other : hunks) {
                 if (other != hunk && other.file == hunk.file && other.start >= oldEnd) {
@@ -1030,7 +1444,7 @@ public final class ReviewBatchAction extends DumbAwareAction {
                     other.end += delta;
                 }
             }
-            hunk.status = "Reverted";
+            hunk.status = status;
             afterDecision();
         }
     }

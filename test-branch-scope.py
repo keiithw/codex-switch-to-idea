@@ -1,4 +1,4 @@
-"""Verify that checkouts and history rewrites cannot pollute shared review batches."""
+"""Verify branch boundaries for turn reviews and standalone snapshots."""
 
 import hashlib
 import json
@@ -27,9 +27,9 @@ with tempfile.TemporaryDirectory(prefix='codex-branch-test-') as temporary:
         git('add', '.')
         git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message)
 
-    def event(kind, session, turn, command='git add .'):
+    def event(kind, session, turn, command='git add .', tool='write'):
         payload = {'hook_event_name': kind, 'session_id': session, 'turn_id': turn, 'cwd': str(repo),
-                   'tool_name': 'Bash', 'tool_input': {'command': command}}
+                   'tool_name': 'Bash', 'tool_use_id': tool, 'tool_input': {'command': command}}
         result = subprocess.run([sys.executable, '-X', 'utf8', str(runtime / 'codex-batch-hooks.py')],
                                 input=json.dumps(payload), capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stderr + result.stdout
@@ -39,7 +39,14 @@ with tempfile.TemporaryDirectory(prefix='codex-branch-test-') as temporary:
 
     def active():
         result = subprocess.check_output([sys.executable, '-X', 'utf8', str(runtime / 'codex-batch-hooks.py'), '--status'], text=True)
-        return json.loads(result)['active']
+        return json.loads(result)['turnBatches']
+
+    def review(batch):
+        manifest = batch / 'review.json'
+        deadline = time.monotonic() + 45
+        while not manifest.is_file() and time.monotonic() < deadline:
+            time.sleep(0.15)
+        return json.loads(manifest.read_text(encoding='utf-8-sig'))
 
     def export(action, batch):
         return subprocess.run([shutil.which('pwsh'), '-NoProfile', '-NonInteractive', '-File',
@@ -61,32 +68,30 @@ with tempfile.TemporaryDirectory(prefix='codex-branch-test-') as temporary:
     event('PreToolUse', 'switcher', 's1', 'git switch feature')
     assert active() == []
     event('PreToolUse', 'writer-a', 'a1', 'git checkout -- Sample.java')
-    event('PreToolUse', 'writer-b', 'b1')
-    old = active()[0]['batch']
+    old = runtime / 'review-batches' / active()[0]['batch']
     source.write_text('baseline\nold-branch edit carried by Git\n', encoding='utf-8')
+    event('PostToolUse', 'writer-a', 'a1')
     git('checkout', '-q', 'feature')
     index_before = hashlib.sha256((repo / '.git' / 'index').read_bytes()).hexdigest()
 
-    # The next write rotates the baseline and preserves both still-active writers.
-    event('PreToolUse', 'writer-a', 'a1')
-    row = active()[0]
-    assert row['batch'] != old
-    assert {member['session'] for member in row['sessions']} == {'writer-a', 'writer-b'}
-    assert (runtime / 'review-batches' / old / 'branch-conflict.json').exists()
-    assert not (runtime / 'review-batches' / old / 'review.json').exists()
+    # The next write starts a new branch batch and exports only the old branch's captured edit.
+    event('PreToolUse', 'writer-a', 'a1', tool='feature-write')
+    row, = active()
     new = runtime / 'review-batches' / row['batch']
+    assert new != old and row['session'] == 'writer-a' and row['turn'] == 'a1'
     baseline = json.loads((new / 'baseline.json').read_text(encoding='utf-8-sig'))
     assert baseline['Branch'] == 'feature' and baseline['Head'] == git('rev-parse', 'HEAD')
     source.write_text('baseline\nold-branch edit carried by Git\nnew-branch edit\n', encoding='utf-8')
+    event('PostToolUse', 'writer-a', 'a1', tool='feature-write')
     event('Stop', 'writer-a', 'a1')
-    assert not (new / 'review.json').exists()
-    event('Stop', 'writer-b', 'b1')
-    deadline = time.monotonic() + 45
-    while not (new / 'review.json').exists() and time.monotonic() < deadline:
-        time.sleep(0.15)
-    manifest = json.loads((new / 'review.json').read_text(encoding='utf-8-sig'))
-    assert manifest['Files'] == ['Sample.java']
-    assert (new / 'before' / 'Sample.java').read_text().endswith('old-branch edit carried by Git\n')
+    old_review, new_review = review(old), review(new)
+    assert old_review['Branch'] == 'main' and new_review['Branch'] == 'feature'
+    assert old_review['Files'] == new_review['Files'] == ['Sample.java']
+    assert not old_review['Conflicts'] and not new_review['Conflicts']
+    old_after = (old / 'after' / 'Sample.java').read_text()
+    assert old_after == 'baseline\nold-branch edit carried by Git\n'
+    assert (new / 'before' / 'Sample.java').read_text() == old_after
+    assert (new / 'after' / 'Sample.java').read_text() == old_after + 'new-branch edit\n'
     assert hashlib.sha256((repo / '.git' / 'index').read_bytes()).hexdigest() == index_before
 
     # Standalone Finish rejects a branch switch even if no second PreToolUse observed it.
@@ -121,6 +126,6 @@ with tempfile.TemporaryDirectory(prefix='codex-branch-test-') as temporary:
     assert export('Start', 'detached').returncode == 0
     git('checkout', '--detach', '-q', 'feature')
     assert export('Finish', 'detached').returncode != 0
-    print('PASS: pure checkout exclusion, file checkout detection, branch rotation, active-writer carry-over, '
-          'branch-only files excluded, last writer closes, direct Finish guard, ordinary commits allowed, '
+    print('PASS: pure checkout exclusion, file checkout detection, separate branch reviews, '
+          'branch-only files excluded, direct Finish guard, ordinary commits allowed, '
           'history reset rejected, legacy/detached identity rejected, index untouched by snapshots.')
