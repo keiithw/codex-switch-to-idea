@@ -66,6 +66,32 @@ with tempfile.TemporaryDirectory() as temporary:
         assert manifest(bid)["Files"] == ["two.txt"]
         assert (home / "review-batches" / "old-shared" / "after" / "one.txt").read_text() == "legacy\n"
 
+        # Live notices must retain the first tool's files when IDEA polls after a later tool.
+        first, batch = start("cumulative", "preview-1", "one.txt")
+        notice = home / "live-review" / (batch + ".json")
+        (repo / "one.txt").write_text("preview one\n", encoding="utf-8")
+        hook.tool_preview(home, db, first)
+        assert [row["path"] for row in json.loads(notice.read_text(encoding="utf-8"))["files"]] == ["one.txt"]
+
+        shell = dict(first, tool_name="exec_command", tool_use_id="preview-2",
+                     tool_input={"command": "python update_files.py"})
+        joined, errors = hook.begin(db, home, settings, shell)
+        assert not errors and all(row["batch"] == batch for row in joined)
+        (repo / "two.txt").write_text("preview two\n", encoding="utf-8")
+        hook.tool_preview(home, db, shell)
+        rows = json.loads(notice.read_text(encoding="utf-8"))["files"]
+        assert [(row["path"], row["before"], row["after"]) for row in rows] == [
+            ("one.txt", "turn a\n", "preview one\n"), ("two.txt", "turn b\n", "preview two\n")]
+
+        # Reverting a file to its original text removes it from the live and final review.
+        undo, _ = start("cumulative", "preview-3", "one.txt")
+        (repo / "one.txt").write_text("turn a\n", encoding="utf-8")
+        hook.tool_preview(home, db, undo)
+        assert [row["path"] for row in json.loads(notice.read_text(encoding="utf-8"))["files"]] == ["two.txt"]
+        stop("cumulative")
+        hook.drain_finish_jobs(home, settings, db)
+        assert manifest(batch)["Files"] == ["two.txt"]
+
         a, aid = start("c", "3", "race.txt")
         b, bid = start("d", "4", "race.txt")
         (repo / "race.txt").write_text("first writer\n", encoding="utf-8")

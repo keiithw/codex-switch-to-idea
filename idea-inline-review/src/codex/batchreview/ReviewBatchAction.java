@@ -494,7 +494,9 @@ public final class ReviewBatchAction extends DumbAwareAction {
             var entries = new ArrayList<BatchEntry>();
             for (Path path : listBatches(root, includePending)) {
                 String batch = path.getFileName().toString();
-                entries.add(batchEntry(path, recording.get(batch), pending.get(batch), unavailable, gson));
+                BatchEntry entry = batchEntry(path, recording.get(batch), pending.get(batch), unavailable, gson);
+                // Hide completed empty batches while retaining actionable failures and active recordings.
+                if (entry.stage() != BatchStage.NO_CHANGES) entries.add(entry);
             }
             return entries;
         } catch (IOException failure) {
@@ -840,8 +842,15 @@ public final class ReviewBatchAction extends DumbAwareAction {
                         before.substring(fragment.getStartOffset1(), fragment.getEndOffset1())));
             }
         }
-        if (hunks.isEmpty()) return;
         Review previous = project.getUserData(ACTIVE_REVIEW);
+        // Clear the recording preview if subsequent tools undid every change in this batch.
+        if (hunks.isEmpty()) {
+            if (previous != null && batch.equals(previous.recordingBatch)) {
+                previous.clear();
+                project.putUserData(ACTIVE_REVIEW, null);
+            }
+            return;
+        }
         if (previous != null) previous.clear();
         Review next = new Review(project, hunks, batch);
         project.putUserData(ACTIVE_REVIEW, next);

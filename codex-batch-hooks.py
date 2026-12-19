@@ -193,8 +193,8 @@ def write_repositories(payload, db):
     else:
         paths = []
     if paths:
-        # Resolve each edit independently so a cross-repository patch gets separate baselines.
-        roots = set()
+        # Group by existing parent so files in one directory share a Git query.
+        parents = set()
         for value in paths:
             target = Path(value.strip())
             if not target.is_absolute():
@@ -204,9 +204,9 @@ def write_repositories(payload, db):
             parent = target.parent
             while not parent.exists() and parent != parent.parent:
                 parent = parent.parent
-            root = review_repository(parent)
-            if root:
-                roots.add(root)
+            parents.add(parent.resolve())
+        # Let Git resolve each distinct directory, including nested repos and linked worktrees.
+        roots = {root for parent in parents if (root := review_repository(parent))}
         return sorted(roots)
     if tool not in ('Bash', 'exec_command', 'apply_patch', 'Edit', 'Write'):
         return []
@@ -221,13 +221,14 @@ def write_repositories(payload, db):
     return [root] if root else []
 
 
-def reserve_tool(db, payload, wait_seconds=8):
+def reserve_tool(db, payload, wait_seconds=8, *, roots=None):
     """Give overlapping writers a bounded opportunity to complete capture in order."""
     tool = payload.get('tool_use_id')
     if not tool:
         return True
     session, turn = payload['session_id'], payload['turn_id']
-    roots = write_repositories(payload, db)
+    if roots is None:
+        roots = write_repositories(payload, db)
     if not roots:
         return True
     arguments = payload.get('tool_input') or {}
@@ -475,10 +476,11 @@ def queue_turn_finish(db, row, reason):
     audit(db, 'queued-turn', row['repo'], batch, row['session'], row['turn'], reason)
 
 
-def begin(db, home, settings, payload):
+def begin(db, home, settings, payload, *, roots=None):
     """Assign each intended repository to the current turn and record the tool's pre-write state."""
     session, turn = payload['session_id'], payload['turn_id']
-    roots = write_repositories(payload, db)
+    if roots is None:
+        roots = write_repositories(payload, db)
     joined = []
     for repo in roots:
         with repository_finish_lock(home, repo):
@@ -725,6 +727,108 @@ def capture_tool_after(repo, state, shell):
     return changes
 
 
+def native_patch_changes(payload):
+    """Read only this tool's completed patch from the local Codex transcript."""
+    transcript = payload.get('transcript_path')
+    if payload.get('tool_name') != 'apply_patch' or not isinstance(transcript, str) or not transcript:
+        return {}
+    # Bound work on large conversations and ignore a line that is still being written.
+    try:
+        with Path(transcript).open('rb') as stream:
+            size = stream.seek(0, os.SEEK_END)
+            start = max(0, size - 2 * 1024 * 1024)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            lines = stream.read().split(b'\n')
+    except OSError:
+        return {}
+    for line in reversed(lines[:-1]):
+        if b'"FileChange"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        data = event.get('payload') if isinstance(event, dict) else None
+        item = data.get('item') if isinstance(data, dict) else None
+        if not isinstance(item, dict):
+            continue
+        if (event.get('type') == 'event_msg' and data.get('type') == 'item_completed'
+                and data.get('thread_id') == payload['session_id'] and data.get('turn_id') == payload['turn_id']
+                and item.get('type') == 'FileChange' and item.get('id') == payload['tool_use_id']
+                and item.get('status') == 'completed' and isinstance(item.get('changes'), dict)):
+            return {os.path.normcase(path): change for path, change in item['changes'].items()}
+    return {}
+
+
+def restore_before(after, hunks):
+    """Restore the original text using ordered, non-overlapping character ranges."""
+    parts, cursor = [], 0
+    for start, end, removed in hunks:
+        parts.extend((after[cursor:start], removed))
+        cursor = end
+    parts.append(after[cursor:])
+    return ''.join(parts)
+
+
+def encode_native_before(previous, current, change):
+    """Store the Codex patch as reverse edits only when it reproduces the captured baseline exactly."""
+    if (not isinstance(change, dict) or change.get('type') != 'update' or change.get('move_path')
+            or not previous[2] or not current[2] or not isinstance(change.get('unified_diff'), str)):
+        return json.dumps(previous)
+    # Codex's unified diff carries new-side line coordinates. Validate both content and hunk lengths.
+    text = current[1]
+    lines, cursor, hunks = [], 0, []
+    for match in re.finditer('\n', text):
+        lines.append(cursor)
+        cursor = match.end()
+    if cursor < len(text):
+        lines.append(cursor)
+    lines.append(len(text))
+    removed, added, end = [], [], 0
+    header = None
+    patch_lines = change['unified_diff'].split('\n')
+    if patch_lines[-1] == '':
+        patch_lines.pop()
+    # A sentinel closes the final hunk through the same checks used for earlier hunks.
+    for line in patch_lines + ['@@ -0,0 +0,0 @@']:
+        if line.startswith('@@'):
+            if header is not None:
+                first, old_count, new_count = header
+                last = first + new_count
+                if (first < 0 or last >= len(lines) or len(removed) != old_count or len(added) != new_count
+                        or lines[first] < end or text[lines[first]:lines[last]] != ''.join(added)):
+                    return json.dumps(previous)
+                end = lines[last]
+                hunks.append((lines[first], end, ''.join(removed)))
+            match = re.fullmatch(r'@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?', line)
+            if not match:
+                return json.dumps(previous)
+            old_count, new_start, new_count = (int(value) if value is not None else 1 for value in match.groups())
+            header = (new_start - bool(new_count), old_count, new_count)
+            removed, added = [], []
+        elif header is not None and line[:1] in (' ', '+', '-'):
+            if line[0] != '+':
+                removed.append(line[1:] + '\n')
+            if line[0] != '-':
+                added.append(line[1:] + '\n')
+        else:
+            return json.dumps(previous)
+    if not hunks or restore_before(text, hunks) != previous[1]:
+        return json.dumps(previous)
+    compact = json.dumps({'codex_reverse': hunks})
+    return compact if len(compact) < len(previous[1]) else json.dumps(previous)
+
+
+def recorded_before(row, after):
+    """Read older full snapshots and recover the original text from experimental rows."""
+    before = json.loads(row['before_text'])
+    if isinstance(before, dict):
+        return [True, restore_before(after[1], before['codex_reverse']), True]
+    return before
+
+
 def tool_preview(home, db, payload, before=False):
     """Accumulate paired writes and publish their observations in repository order."""
     tool = payload.get('tool_use_id')
@@ -743,6 +847,7 @@ def tool_preview(home, db, payload, before=False):
             for window in unmatched:
                 audit(db, 'shell-post-unmatched', window['repo'], window['batch'],
                       payload['session_id'], payload['turn_id'], tool)
+    native = native_patch_changes(payload) if windows and (home / 'experimental-codex-diff').is_file() else {}
     for window in windows:
         repo, batch = Path(window['repo']).resolve(), window['batch']
         # Keep pre/post boundaries ordered within a worktree while allowing other repos to proceed.
@@ -759,7 +864,6 @@ def tool_preview(home, db, payload, before=False):
                 overlaps = json.loads(active['overlaps'])
                 unknown_writer = None in overlaps
                 overlapping_paths = {path.casefold() for paths in overlaps if paths is not None for path in paths}
-                changes = []
                 for relative, previous, current in observed:
                     # Unsupported content and uncertain ownership cannot drive an automatic rollback.
                     if not previous[0] or not current[0]:
@@ -767,26 +871,47 @@ def tool_preview(home, db, payload, before=False):
                         continue
                     saved = db.execute('SELECT * FROM turn_files WHERE batch=? AND path=?',
                                        (batch, relative)).fetchone()
+                    last = json.loads(saved['after_text']) if saved else None
                     conflicted = bool(unknown_writer or relative.casefold() in overlapping_paths
-                                      or (saved and (saved['conflict'] or json.loads(saved['after_text']) != previous)))
+                                      or (saved and (saved['conflict'] or last != previous)))
+                    # A reverse patch refers to the saved after text. Recover it before replacing that text.
+                    if saved and saved['before_text'] and saved['before_text'].startswith('{'):
+                        db.execute('UPDATE turn_files SET before_text=? WHERE batch=? AND path=?',
+                                   (json.dumps(recorded_before(saved, last)), batch, relative))
                     if conflicted:
                         mark_turn_conflict(db, batch, relative, previous, current)
                     else:
+                        native_change = native.get(os.path.normcase(str(repo / relative))) if not saved else None
                         db.execute('''INSERT INTO turn_files(batch,path,before_text,after_text) VALUES(?,?,?,?)
                                       ON CONFLICT(batch,path) DO UPDATE SET after_text=excluded.after_text''',
-                                   (batch, relative, json.dumps(previous), json.dumps(current)))
-                    changes.append({'path': relative, 'before': previous[1], 'after': current[1],
-                                    'hadBefore': previous[2], 'hasAfter': current[2], 'conflicted': conflicted})
+                                   (batch, relative, encode_native_before(previous, current, native_change), json.dumps(current)))
+                # Read the whole turn before finalization can remove its recorded rows.
+                preview = turn_preview_files(db, batch) if observed else None
                 db.execute('DELETE FROM turn_tools WHERE batch=? AND tool=?', (batch, tool))
                 if window['shell']:
                     audit(db, 'shell-post', window['repo'], batch, payload['session_id'], payload['turn_id'], tool)
             # The captured review is durable even if the disposable live notice cannot be written.
-            if changes:
+            if preview is not None:
                 notices = home / 'live-review'
                 notices.mkdir(exist_ok=True)
                 atomic_preview_json(notices / (batch + '.json'),
-                                    {'batch': batch, 'repository': str(repo), 'files': changes})
+                                    {'batch': batch, 'repository': str(repo), 'files': preview})
     return False
+
+
+def turn_preview_files(db, batch):
+    """Return the net text changes for the active turn in the same order as the final review."""
+    files = []
+    for row in db.execute('SELECT * FROM turn_files WHERE batch=? ORDER BY path', (batch,)):
+        # Rows without both observations are diagnostic only. A change undone in this turn drops out.
+        if row['before_text'] is None or row['after_text'] is None:
+            continue
+        after = json.loads(row['after_text'])
+        before = recorded_before(row, after)
+        if before != after:
+            files.append({'path': row['path'], 'before': before[1], 'after': after[1],
+                          'hadBefore': before[2], 'hasAfter': after[2], 'conflicted': bool(row['conflict'])})
+    return files
 
 
 def export_turn(db, folder, batch, baseline):
@@ -799,7 +924,8 @@ def export_turn(db, folder, batch, baseline):
         # Keep conflict observations apart so older plugins still exclude them from rollback.
         if row['before_text'] is None or row['after_text'] is None:
             continue
-        before, after = json.loads(row['before_text']), json.loads(row['after_text'])
+        after = json.loads(row['after_text'])
+        before = recorded_before(row, after)
         if before == after:
             continue
         for side, captured in (('before', before), ('after', after)):
@@ -1153,8 +1279,10 @@ def run_hook(home, args, sample):
         drain_end_requests(home, db)
         if payload['hook_event_name'] == 'PreToolUse':
             try:
-                reserve_tool(db, payload)
-                joined, failures = begin(db, home, settings, payload)
+                # Reserve and capture the same worktrees using one resolution for this invocation.
+                roots = write_repositories(payload, db)
+                reserve_tool(db, payload, roots=roots)
+                joined, failures = begin(db, home, settings, payload, roots=roots)
             except EndSnapshotPending as error:
                 release_tool(db, payload)
                 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',

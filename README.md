@@ -8,13 +8,15 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 ## 实时跟随与钩子升级
 
+0.4.28 在同一回合累计显示补丁和 Shell 写入的差异，批次列表默认隐藏空批次。钩子按目录合并 Git 仓库查询，并在同一次写入前回调中复用查询结果。可选的 Codex 差异存储实验能减少 SQLite 临时快照。
+
 0.4.27 批量读取 Git 基线，缩短跨仓库并发时的数据库写锁持有时间。冲突文件保留已采集的差异供审查。已确认归属的改动可按块撤销，目标行重叠且范围可定位时可使用 IDEA 三方合并。
 
 0.4.24 按仓库、会话和回合独立审查，并修复同回合工具重叠的冲突误报。0.4.21 增加 Pending 批次强制收尾按钮。0.4.20 在 Marketplace Overview 中提供中英文能力说明。0.4.19 支持 Codex 的 `apply_patch` 和终端写入（含 PowerShell、Python）。终端写入返回时，钩子保存当时的文件内容，后台生成预览，IDEA 随后高亮本次变更。已识别的只读命令直接跳过快照处理，包括简单的 PowerShell 读取接 Select-Object -First 或 -Last。用 F7 / Shift+F7 在同文件不同位置及多个文件之间导航。批次录制中禁用 √ 和 ×，正式快照生成后恢复审查操作。
 
-1. 下载并解压最新 GitHub 仓库 ZIP，在该目录执行 `.\Install.ps1`，更新配套脚本并注册 `PostToolUse`。
-2. 在 Codex Settings → Hooks（CLI 为 `/hooks`）审阅并信任新的 `PostToolUse`。确认匹配规则包含 `Bash`、`exec_command` 和 `apply_patch`。如未看到新条目，重启 Codex。
-3. 在 IDEA 安装 0.4.27 并重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认 IDE 跳到改动处，且本轮结束、快照生成后，审查操作恢复。
+1. 下载并解压最新 GitHub 仓库 ZIP，在该目录执行 `.\Install.ps1`，一次更新配套脚本并合并所需 Hooks。
+2. 在 Codex Settings → Hooks（CLI 为 `/hooks`）检查信任状态。Codex 提示有新增或更新的命令时，审阅后信任。
+3. 在 IDEA 通过 Marketplace 更新到 0.4.28，或从磁盘安装本版 ZIP，然后重启。打开同一个 Git 项目，让 Codex 做一次小修改，确认实时预览和回合结束后的审查均可用。
 
 终端预览在命令返回后比较文件内容。忽略规则排除的未跟踪文件和命令返回后才发生的后台写入不在实时预览范围内。
 
@@ -28,7 +30,7 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 
 1. 下载仓库 ZIP 并解压到固定目录，例如 `C:\Tools\CodexSwitch2IDEA`。
 2. 在解压目录打开 PowerShell，运行下方安装命令。安装器会配置全局生命周期 Hooks，并创建 O/D 监听的登录自启项。
-3. IDEA 中打开 Settings → Plugins → 齿轮 → Install Plugin from Disk，选择 `idea-inline-review/codex-batch-inline-review-0.4.27.zip`，重启 IDEA。
+3. 在 IDEA 的 Marketplace 安装 Codex Diff Review 0.4.28，或从磁盘选择 `idea-inline-review/codex-batch-inline-review-0.4.28.zip`，然后重启 IDEA。
 4. 在 Codex 打开 Settings → Hooks，或在 CLI 输入 `/hooks`，审阅并信任本工具的新命令。首次安装及命令更新后都需要确认信任，再重新开始一轮任务验证。
 5. 安装器会自动执行安装检查。完成信任和重启 IDEA 后重新运行检查，并按 [安装后检查流程](INSTALL-CHECK.md) 完成功能验收。报告中的 PENDING 需要继续处理。
 
@@ -45,6 +47,15 @@ Windows 本机工具，支持从 Codex 预览跳转到 IntelliJ IDEA，并在 ID
 Hooks 默认写入 `%USERPROFILE%\.codex\hooks.json`；设置了 `CODEX_HOME` 时使用该目录，也可以通过 `-CodexHome` 指定。运行脚本和批次统一放在 `%LOCALAPPDATA%\CodexSwitch2IDEA`。
 
 安装器备份已有 hooks.json，合并本工具的处理器并保留其他 Hooks；重复安装更新本工具的配置。快照处理命令会在同步回调中等待基线完成，避免代码先写入。Hooks 的信任由 Codex 管理，安装器不会代替用户信任命令。
+
+Marketplace 更新的是 IDEA 插件。配套脚本和 Hooks 通过 GitHub 包里的 `Install.ps1` 更新，钩子条目由安装器统一配置。实时审查仍使用 `PreToolUse`、`PostToolUse` 和回合结束事件，Shell 写入仍捕获前后快照。
+
+需要试用 Codex 差异存储时，安装后运行以下命令。钩子会尝试读取 `apply_patch` 的会话差异，校验失败或记录缺失时使用完整快照。该选项不增加钩子，删除开关文件即可关闭。
+
+```powershell
+$flag = Join-Path $env:LOCALAPPDATA 'CodexSwitch2IDEA\experimental-codex-diff'
+New-Item -ItemType File -Path $flag -Force
+```
 
 旧版迁移：本版本通过 Hooks 记录批次，安装器不再写入 AGENTS.md。此前安装过规则的用户，请备份全局 AGENTS.md，并删除其中的 `项目代码改动批次自动记录` 一节，或删除 `codex-switch-to-idea:batch-recording:start/end` 标记之间的旧规则段，避免代理再次手动启动同一仓库的批次。
 

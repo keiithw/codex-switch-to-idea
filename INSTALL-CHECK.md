@@ -20,7 +20,7 @@ python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\check-install.py"
 | O/D 监听 | 恰好一个对应 PowerShell 进程、启动错误日志 | 退出旧监听后启动快捷方式，检查端口以外的快捷键冲突 |
 | R 插件 | 安装 JAR 中的版本和 Ctrl+Alt+R 动作声明 | IDEA 中 Install Plugin from Disk |
 | IDEA 实际加载 | 最近启动日志里的插件版本匹配磁盘版本 | 重启对应 IDEA 实例 |
-| Codex Hooks | 通过本机 app-server hooks/list 查询五个启用事件和重复项 | 检查 hooks.json 来源、错误信息及配置重复 |
+| Codex Hooks | 通过本机 app-server hooks/list 查询安装器注册的生命周期事件和重复项 | 检查 hooks.json 来源、错误信息及配置重复 |
 | Hooks 信任 | Codex 返回的 trustStatus | Settings → Hooks 审阅并信任，CLI 可用 /hooks |
 | 可选 Ding | 通知 Hook 启用、已信任，本机设置存在 | 登录 DWS，再运行 Install.ps1 -EnableDing |
 
@@ -32,7 +32,7 @@ Hooks 必须由本人在 Codex 中信任。安装器不写信任状态，也不�
 
 1. 打开 IDEA 项目和 Codex，在 Codex 预览一份真实源码。悬停目标行按 Alt+Shift+O，确认 IDEA 的文件和行号正确。脚本读取不到位置时可能只打开文件。
 2. 在可回撤的测试仓库开始一轮小改动。检查 `python -X utf8 "$env:LOCALAPPDATA\CodexSwitch2IDEA\codex-batch-hooks.py" --status`，确认仓库、批次和当前参与列表正确。普通聊天不应加入，复杂 Shell 可能保守加入。
-3. 用两个聊天交错写同一测试仓库。第一个结束后快照继续，最后一个退出后才生成 review.json。检查批次的 hook-sessions.json。确认基线包含任务前已有改动，未混入分支历史。
+3. 同一回合先用补丁改一个文件，再用 Shell 改另一个文件。检查 IDEA 的实时预览由一个文件累积到两个文件。本轮结束后核对同一份 `review.json`，并在 IDEA 回撤一个测试改动，确认另一个文件保留原改动。
 4. 按 Alt+Shift+D，确认 before/after 弹窗的文件和增删改范围正确。按 IDEA 的 Ctrl+Alt+R，确认打开对应项目最新批次，使用同一文件至少两处改动测试逐块导航。
 5. 在测试文件分别点 ✓ 和 ×，确认自动跳下一处未审、完成后工具栏消失。× 后保存文件，核对磁盘与 Git diff。新增和删除文件也分别验证。测试结束后恢复本轮全部临时改动，保留用户已有改动。
 
